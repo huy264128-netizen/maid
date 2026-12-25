@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.aaa000111.maid.R
+import top.aaa000111.maid.agent.loop.HistoryRequest
+import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiSource
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.androidtool.PrivilegeManager
 import top.aaa000111.maid.provider.LlmProviderRegistry
@@ -35,6 +37,14 @@ import top.aaa000111.maid.settings.PersonaRepository
 class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private val dispatcher: ChatTaskDispatcher = ChatBackgroundRuntime.current
+    val agentLoopSource: AgentLoopUiSource get() = dispatcher
+
+    internal fun historyRequest(sessionId: String) = dispatcher.historyRequest(sessionId)
+
+    internal fun decideHistoryRequest(request: HistoryRequest, approved: Boolean) {
+        if (request.id.sessionId != currentSessionId.value) return
+        dispatcher.decideHistoryRequest(request.id, approved)
+    }
 
     private val defaultSessionTitle: String =
         application.getString(R.string.chat_default_session_title)
@@ -107,9 +117,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             snapshots.firstOrNull()?.id ?: activeId
         }
-        if (effectiveActiveId != activeId && effectiveActiveId.isNotBlank()) {
-            currentSessionId.value = effectiveActiveId
-        }
         ChatUiState(
             sessions = snapshots,
             currentSessionId = effectiveActiveId,
@@ -130,6 +137,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             isGenerating = dispatcher.isSessionGenerating(initialSession.id),
         ),
     )
+
+    init {
+        viewModelScope.launch {
+            dispatcher.sessions.collect { sessionList ->
+                val activeId = currentSessionId.value
+                if (sessionList.isNotEmpty() && sessionList.none { it.id == activeId }) {
+                    currentSessionId.value = sessionList.first().id
+                }
+            }
+        }
+    }
 
     fun refreshPersonaPresets() {
         viewModelScope.launch {
@@ -239,7 +257,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         pendingImageUris.value = emptyList()
     }
 
-    fun sendMessage() {
+    fun sendMessage() = sendDraft(task = false)
+
+    fun sendTaskMessage(sessionId: String) {
+        if (currentSessionId.value == sessionId) sendDraft(task = true)
+    }
+
+    private fun sendDraft(task: Boolean) {
         if (isSwitchingModelGroup.value || _isSwitchingPersona.value) return
         val userInput = UserInput(
             text = inputText.value,
@@ -254,9 +278,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        inputText.value = ""
-        clearPendingAttachments()
-        dispatcher.submitInput(session = session, input = userInput)
+        val accepted = if (task) dispatcher.submitInput(session, userInput) else dispatcher.submitMessage(session, userInput)
+        if (accepted) {
+            inputText.value = ""
+            clearPendingAttachments()
+        }
     }
 
     fun stopGenerating() {
@@ -298,7 +324,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             val app = getApplication<Application>()
-            val result = SessionFileOpener.openFile(
+            val result = SessionFileOpener.openFileAsync(
                 context = app,
                 uri = resolved.first,
                 fileName = resolved.third,

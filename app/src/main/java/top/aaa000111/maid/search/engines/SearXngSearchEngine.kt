@@ -23,7 +23,7 @@ import top.aaa000111.maid.search.TinyModelSearchResultFilter
 
 /**
  * SearXNG 可选元搜索引擎封装：
- * - 支持三种模式（通过 [SearchSettingsConfig] 配置，默认关闭）：
+ * - 支持三种模式（通过 [SearchSettingsConfig] 配置，默认本机 PRoot 托管）：
  *   1. `DISABLED`：直接跳过，零网络与内存开销；
  *   2. `EXTERNAL`：连接用户自建或信任的远程 SearXNG 实例；
  *   3. `PROOT_LOCAL`：连接内置 PRoot Linux 容器按需托管的本机 SearXNG（`http://127.0.0.1:<port>`），

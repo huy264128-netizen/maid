@@ -20,8 +20,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayInputStream
-import java.net.InetAddress
-import java.net.URI
 import kotlin.coroutines.resume
 import kotlin.time.Duration.Companion.milliseconds
 import top.aaa000111.maid.runtime.TimedWait
@@ -109,6 +107,7 @@ internal class RenderedWebPageLoader(private val context: Context) {
                     @Suppress("UNREACHABLE_CODE")
                     error("网页渲染未完成")
                 } finally {
+                    runCatching { view.stopLoading() }
                     view.destroy()
                 }
             }
@@ -138,18 +137,11 @@ internal class RenderedWebPageLoader(private val context: Context) {
         fun isHttpsWebUrl(url: String): Boolean =
             SearchEngine.isValidHttpUrl(url) &&
                 url.startsWith("https://", ignoreCase = true) &&
-                !WebPageFetcher.isDisallowedLocalTarget(url)
+                !PublicUrlGuard.isDisallowedHostSyntax(url)
 
         fun isPublicWebUrl(url: String): Boolean {
             if (!isHttpsWebUrl(url)) return false
-            return runCatching {
-                InetAddress.getAllByName(URI(url).host).all { address ->
-                    !address.isAnyLocalAddress && !address.isLoopbackAddress &&
-                        !address.isLinkLocalAddress && !address.isSiteLocalAddress &&
-                        !address.isMulticastAddress && (address.address.size != 16 ||
-                            (address.address[0].toInt() and 0xfe) != 0xfc)
-                }
-            }.getOrDefault(false)
+            return PublicUrlGuard.isPublicResolvedUrl(url)
         }
     }
 }

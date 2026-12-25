@@ -6,9 +6,13 @@ import android.content.Intent
 import android.net.Uri
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.Locale
 
 data class FileOpenResult(
@@ -18,14 +22,16 @@ data class FileOpenResult(
 
 /**
  * 负责安全地通过系统应用打开会话内部文件或外部 URI：
- * - 对应用内部 `<filesDir>/<session_id>/<file_id>` 这类无扩展名文件，会在 `<cacheDir>/open_files/` 下
- *   按原始文件名建立可读副本并通过 `FileProvider` 授权，确保第三方应用正确识别文件名与扩展名；
+ * - 对应用内部本地文件统一在 `<cacheDir>/open_files/` 下按原始文件名建立受控副本并通过 `FileProvider` 授权，
+ *   确保第三方应用正确识别文件名与扩展名且绝不暴露私有目录根路径；
  * - 对 `content://` URI 直接携带 `FLAG_GRANT_READ_URI_PERMISSION` 发起 `ACTION_VIEW`；
  * - 若具体 MIME 类型无匹配应用，自动回退到通配类型系统选择器。
  */
 object SessionFileOpener {
 
-    private const val OPEN_CACHE_DIR_NAME = "open_files"
+    internal const val OPEN_CACHE_DIR_NAME = "open_files"
+    private const val STALE_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
+    private const val MAX_STAGED_ENTRIES = 32
 
     private val fallbackMimeTypes: Map<String, String> = mapOf(
         "txt" to "text/plain",
@@ -98,38 +104,83 @@ object SessionFileOpener {
         return "*/*"
     }
 
+    suspend fun openFileAsync(
+        context: Context,
+        uri: String,
+        fileName: String = "",
+        fallbackUri: String = uri,
+    ): FileOpenResult {
+        val prepared = withContext(Dispatchers.IO) {
+            prepareShareTarget(
+                context = context,
+                uri = uri,
+                fileName = fileName,
+                fallbackUri = fallbackUri,
+            )
+        } ?: return FileOpenResult(
+            success = false,
+            message = if (uri.isBlank() && fallbackUri.isBlank()) "文件 URI 为空" else "找不到可打开的文件",
+        )
+
+        return withContext(Dispatchers.Main.immediate) {
+            launchViewIntent(
+                context = context,
+                shareUri = prepared.first,
+                resolvedMime = prepared.second,
+                chooserTitle = fileName,
+            )
+        }
+    }
+
     fun openFile(
         context: Context,
         uri: String,
         fileName: String = "",
         fallbackUri: String = uri,
     ): FileOpenResult {
+        if (uri.isBlank() && fallbackUri.isBlank()) {
+            return FileOpenResult(success = false, message = "文件 URI 为空")
+        }
+        val prepared = prepareShareTarget(
+            context = context,
+            uri = uri,
+            fileName = fileName,
+            fallbackUri = fallbackUri,
+        ) ?: return FileOpenResult(success = false, message = "找不到可打开的文件")
+
+        return launchViewIntent(
+            context = context,
+            shareUri = prepared.first,
+            resolvedMime = prepared.second,
+            chooserTitle = fileName,
+        )
+    }
+
+    private fun prepareShareTarget(
+        context: Context,
+        uri: String,
+        fileName: String,
+        fallbackUri: String,
+    ): Pair<Uri, String>? {
         val candidates = listOf(uri.trim(), fallbackUri.trim())
             .filter { it.isNotEmpty() }
             .distinct()
-        if (candidates.isEmpty()) {
-            return FileOpenResult(success = false, message = "文件 URI 为空")
-        }
+        if (candidates.isEmpty()) return null
 
         val authority = "${context.packageName}.fileprovider"
-        var resolvedShareUri: Uri? = null
-        var resolvedMime = "*/*"
-
         for (candidate in candidates) {
             if (candidate.startsWith("content://", ignoreCase = true)) {
                 val parsed = runCatching { Uri.parse(candidate) }.getOrNull() ?: continue
-                resolvedShareUri = parsed
-                resolvedMime = resolveMimeType(context = context, fileName = fileName, rawUri = candidate)
-                break
+                val mime = resolveMimeType(context = context, fileName = fileName, rawUri = candidate)
+                return parsed to mime
             }
 
             if (candidate.startsWith("http://", ignoreCase = true) ||
                 candidate.startsWith("https://", ignoreCase = true)
             ) {
                 val parsed = runCatching { Uri.parse(candidate) }.getOrNull() ?: continue
-                resolvedShareUri = parsed
-                resolvedMime = resolveMimeType(context = null, fileName = fileName, rawUri = candidate)
-                break
+                val mime = resolveMimeType(context = null, fileName = fileName, rawUri = candidate)
+                return parsed to mime
             }
 
             val localFile = SessionAttachmentStorage.resolveLocalFileOrNull(candidate) ?: continue
@@ -139,28 +190,34 @@ object SessionFileOpener {
                 raw = fileName.trim().ifEmpty { localFile.name },
                 fallback = localFile.name.ifBlank { "attachment" },
             )
-            val fileToShare = prepareShareableFile(
-                context = context,
-                sourceFile = localFile,
-                desiredFileName = effectiveFileName,
-                authority = authority,
-            )
+            val fileToShare = runCatching {
+                prepareShareableFile(
+                    cacheDir = context.cacheDir,
+                    sourceFile = localFile,
+                    desiredFileName = effectiveFileName,
+                )
+            }.getOrNull() ?: continue
+
             val providerUri = runCatching {
                 FileProvider.getUriForFile(context, authority, fileToShare)
             }.getOrNull() ?: continue
 
-            resolvedShareUri = providerUri
-            resolvedMime = resolveMimeType(
+            val mime = resolveMimeType(
                 context = context,
                 fileName = effectiveFileName,
                 rawUri = candidate,
             )
-            break
+            return providerUri to mime
         }
+        return null
+    }
 
-        val shareUri = resolvedShareUri
-            ?: return FileOpenResult(success = false, message = "找不到可打开的文件")
-
+    private fun launchViewIntent(
+        context: Context,
+        shareUri: Uri,
+        resolvedMime: String,
+        chooserTitle: String,
+    ): FileOpenResult {
         val baseIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(shareUri, resolvedMime)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -177,7 +234,7 @@ object SessionFileOpener {
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                val chooser = Intent.createChooser(fallbackIntent, fileName.ifBlank { null }).apply {
+                val chooser = Intent.createChooser(fallbackIntent, chooserTitle.ifBlank { null }).apply {
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
@@ -195,26 +252,29 @@ object SessionFileOpener {
         }
     }
 
-    private fun prepareShareableFile(
-        context: Context,
+    internal fun prepareShareableFile(
+        cacheDir: File,
         sourceFile: File,
         desiredFileName: String,
-        authority: String,
     ): File {
-        val needsRenameCopy = sourceFile.name != desiredFileName
-        if (!needsRenameCopy) {
-            val directSupported = runCatching {
-                FileProvider.getUriForFile(context, authority, sourceFile)
-                true
-            }.getOrDefault(false)
-            if (directSupported) {
-                return sourceFile
-            }
+        val openCacheRoot = File(cacheDir, OPEN_CACHE_DIR_NAME).apply { mkdirs() }
+        pruneOpenCacheRoot(openCacheRoot)
+
+        val rootCanonical = runCatching { openCacheRoot.canonicalPath }
+            .getOrDefault(openCacheRoot.absolutePath)
+            .trimEnd(File.separatorChar)
+        val sourceCanonical = runCatching { sourceFile.canonicalPath }
+            .getOrDefault(sourceFile.absolutePath)
+
+        if (sourceFile.name == desiredFileName &&
+            sourceCanonical.startsWith("$rootCanonical${File.separator}")
+        ) {
+            sourceFile.setLastModified(System.currentTimeMillis())
+            return sourceFile
         }
 
-        val keyHash = Integer.toHexString(sourceFile.absolutePath.hashCode())
-        val cacheFolder = File(File(context.cacheDir, OPEN_CACHE_DIR_NAME), keyHash)
-        cacheFolder.mkdirs()
+        val keyHash = sha256HexPrefix(sourceCanonical)
+        val cacheFolder = File(openCacheRoot, keyHash).apply { mkdirs() }
         val cachedCopy = File(cacheFolder, desiredFileName)
         val isUpToDate = cachedCopy.isFile &&
             cachedCopy.length() == sourceFile.length() &&
@@ -226,6 +286,41 @@ object SessionFileOpener {
                 StandardCopyOption.REPLACE_EXISTING,
             )
         }
+        val now = System.currentTimeMillis()
+        cachedCopy.setLastModified(now)
+        cacheFolder.setLastModified(now)
         return cachedCopy
+    }
+
+    internal fun pruneOpenCacheRoot(
+        openCacheRoot: File,
+        nowMillis: Long = System.currentTimeMillis(),
+        ttlMillis: Long = STALE_CACHE_TTL_MS,
+        maxEntries: Int = MAX_STAGED_ENTRIES,
+    ) {
+        val entries = openCacheRoot.listFiles()?.toList() ?: return
+        val remaining = mutableListOf<File>()
+        for (entry in entries) {
+            if (nowMillis - entry.lastModified() > ttlMillis) {
+                runCatching { entry.deleteRecursively() }
+            } else {
+                remaining += entry
+            }
+        }
+        if (remaining.size > maxEntries) {
+            remaining.sortedBy { it.lastModified() }
+                .take(remaining.size - maxEntries)
+                .forEach { old -> runCatching { old.deleteRecursively() } }
+        }
+    }
+
+    private fun sha256HexPrefix(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(input.toByteArray(StandardCharsets.UTF_8))
+        return buildString(16) {
+            for (i in 0 until 8) {
+                append(String.format(Locale.US, "%02x", digest[i]))
+            }
+        }
     }
 }

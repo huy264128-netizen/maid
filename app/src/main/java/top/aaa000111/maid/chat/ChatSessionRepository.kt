@@ -14,8 +14,11 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import top.aaa000111.maid.agent.loop.persistence.AgentSessionSnapshot
+import top.aaa000111.maid.agent.loop.persistence.AgentSnapshotCodec
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.provider.LlmProvider
+import top.aaa000111.maid.rag.ChatRagManager
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -37,6 +40,7 @@ data class PersistedChatSession(
     val fileUriPool: List<String> = emptyList(),
     val imageUriPool: List<String> = emptyList(),
     val attachments: List<SessionAttachment> = emptyList(),
+    val agentSnapshot: AgentSessionSnapshot? = null,
 ) {
     val uriPool: List<String>
         get() = (fileUriPool + imageUriPool).distinct()
@@ -89,7 +93,7 @@ class FileChatSessionStore(
     }
 
     override fun loadAllSessions(): List<PersistedChatSession> {
-        drainPendingWrites()
+        flush()
         if (!Files.isDirectory(sessionsDir)) return emptyList()
         val loaded = mutableListOf<PersistedChatSession>()
         Files.newDirectoryStream(sessionsDir, "*$SESSION_FILE_EXT").use { stream ->
@@ -283,21 +287,25 @@ class FileChatSessionStore(
 
     private fun writeAtomically(target: Path, content: String) {
         Files.createDirectories(target.parent)
-        val tempFile = target.parent.resolve("${target.fileName}.tmp")
-        Files.write(tempFile, content.toByteArray(StandardCharsets.UTF_8))
+        val tempFile = Files.createTempFile(target.parent, ".${target.fileName}.", ".tmp")
         try {
-            Files.move(
-                tempFile,
-                target,
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-        } catch (_: Throwable) {
-            Files.move(
-                tempFile,
-                target,
-                StandardCopyOption.REPLACE_EXISTING,
-            )
+            Files.write(tempFile, content.toByteArray(StandardCharsets.UTF_8))
+            try {
+                Files.move(
+                    tempFile,
+                    target,
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: Throwable) {
+                Files.move(
+                    tempFile,
+                    target,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } finally {
+            runCatching { Files.deleteIfExists(tempFile) }
         }
     }
 
@@ -368,10 +376,12 @@ object ChatSessionRepository : ChatSessionStore {
 
     override fun deleteSession(sessionId: String) {
         store?.deleteSession(sessionId)
+        ChatRagManager.enqueueDeleteSession(sessionId)
     }
 
     override fun clearAllSessions() {
         store?.clearAllSessions()
+        ChatRagManager.enqueueClearAll()
     }
 
     override fun getActiveSessionId(): String? = store?.getActiveSessionId()
@@ -421,6 +431,15 @@ internal object ChatSessionJsonCodec {
                 }
             })
             put("history", JsonArray(historyElements))
+            // Single queued write and rename. A bad optional projection must not lose the chat.
+            session.agentSnapshot?.let { snapshot ->
+                val encoded = try {
+                    AgentSnapshotCodec.encode(session.id, snapshot)
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+                if (encoded != null) put("agentSnapshot", encoded)
+            }
         }
         return json.encodeToString(JsonObject.serializer(), root)
     }
@@ -490,6 +509,7 @@ internal object ChatSessionJsonCodec {
             fileUriPool = mergedFilePool,
             imageUriPool = mergedImagePool,
             attachments = mergedAttachments,
+            agentSnapshot = AgentSnapshotCodec.restore(id, root["agentSnapshot"]),
         )
     }
 

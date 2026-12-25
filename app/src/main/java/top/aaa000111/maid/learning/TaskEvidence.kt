@@ -38,6 +38,7 @@ data class SkillUseEvidence(
     val versionHash: String,
     val filePath: String,
     val atMillis: Long,
+    val activationMode: String = "MANUAL",
 )
 
 data class TaskEvidence(

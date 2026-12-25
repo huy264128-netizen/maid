@@ -6,8 +6,10 @@ import ai.koog.agents.core.tools.ToolRegistry
 import ai.koog.agents.core.tools.reflect.tools
 import ai.koog.prompt.dsl.prompt
 import android.content.Context
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import top.aaa000111.maid.browser.BrowserUseToolSet
 import top.aaa000111.maid.browser.HeadlessBrowser
@@ -31,7 +33,10 @@ internal class BrowserUseAgent(private val context: Context) {
                     val browserTools = BrowserUseToolSet(browser, this, context.cacheDir)
                     try {
                         val initialTab = browser.openTab(startUrl.trim().ifEmpty { null })
-                        val systemPrompt = PromptResources.read("browser/system.md") + taskSkillGuidance()
+                        val systemPrompt = PromptResources.read("browser/system.md") + taskSkillGuidance(
+                            intentQuery = task.trim(),
+                            agentType = "BROWSER",
+                        )
                         val agent = AIAgent(
                             promptExecutor = binding.executor,
                             agentConfig = AIAgentConfig(
@@ -49,13 +54,17 @@ internal class BrowserUseAgent(private val context: Context) {
                         try {
                             agent.run("目标：${task.trim()}\n初始标签页：$initialTab").trim()
                         } finally {
-                            agent.close()
+                            withContext(NonCancellable) {
+                                runCatching { agent.close() }
+                            }
                         }
                     } finally {
                         browserTools.cancelTimers()
                     }
                 } finally {
-                    browser.close()
+                    withContext(NonCancellable) {
+                        browser.close()
+                    }
                 }
             }
         } ?: "浏览器任务超时。"

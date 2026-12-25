@@ -7,6 +7,8 @@ import ai.koog.agents.core.tools.annotations.LLMDescription
 import ai.koog.agents.core.tools.annotations.Tool
 import ai.koog.agents.core.tools.reflect.ToolSet
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import top.aaa000111.maid.chat.ChatSession
 import top.aaa000111.maid.chat.SessionAttachment
 import top.aaa000111.maid.chat.UserInput
@@ -628,9 +630,12 @@ class PlannerLifecycleManager(
             lastCompletedMemory = memory.snapshot()
             throw e
         } finally {
-            session?.exitPlanning()
-            activeMemories.remove(memory.planId)
-            virtualDisplays?.close()
+            withContext(NonCancellable) {
+                session?.exitPlanning()
+                activeMemories.remove(memory.planId)
+                imageGen?.cancelTasks()
+                virtualDisplays?.close()
+            }
         }
     }
 

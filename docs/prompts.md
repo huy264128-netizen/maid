@@ -8,7 +8,7 @@
 
 | 目录 | 内容 |
 | --- | --- |
-| [chat/](../app/src/main/resources/prompts/chat/) | 对话系统提示、会话标题、语音转写清洗、信息来源、长期记忆开关说明、用户附件与 Persona 引导 |
+| [chat/](../app/src/main/resources/prompts/chat/) | 对话系统提示、会话标题、语音转写清洗、位置上下文说明、信息来源、长期记忆开关说明、用户附件与 Persona 引导 |
 | [planner/](../app/src/main/resources/prompts/planner/) | 规划系统提示、设备/Linux/调研委托、异步等待、视觉与云端 API 开关说明 |
 | [device/](../app/src/main/resources/prompts/device/) | 设备执行系统提示、视觉工具选择与步数预算建议 |
 | [display/](../app/src/main/resources/prompts/display/) | 虚拟显示器 Agent 的系统提示 |
@@ -17,6 +17,7 @@
 | [vision/](../app/src/main/resources/prompts/vision/) | 独立视觉分析系统提示与默认问题 |
 | [search/](../app/src/main/resources/prompts/search/) | TinyModel 搜索结果相关性过滤提示 |
 | [skill/](../app/src/main/resources/prompts/skill/) | 技能发现、读取与权限边界说明 |
+| [rag/](../app/src/main/resources/prompts/rag/) | 本地长聊天 RAG 工具使用说明、轻量预检线索与显式回忆片段头 |
 
 五类 Agent 的默认系统提示均为各自目录下的 `system.md`。调整 Planner 的启动后等待约定，修改 `planner/async_tasks.md`；调整调研深度，修改 `research/depth_*.md`。
 

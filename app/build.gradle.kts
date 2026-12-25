@@ -13,8 +13,8 @@ android {
         applicationId = "top.aaa000111.maid"
         minSdk = 31
         targetSdk = 37
-        versionCode = 400
-        versionName = "0.4.0"
+        versionCode = 500
+        versionName = "0.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -48,7 +48,7 @@ android {
     buildTypes {
         release {
             optimization {
-                enable = true
+                enable = false
             }
         }
     }

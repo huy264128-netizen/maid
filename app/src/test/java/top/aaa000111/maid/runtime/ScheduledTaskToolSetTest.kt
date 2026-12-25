@@ -13,6 +13,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import top.aaa000111.maid.agent.ScheduledTaskToolSet
+import top.aaa000111.maid.androidtool.AndroidPrivilege
+import top.aaa000111.maid.settings.ModelSafetyConfig
+import top.aaa000111.maid.settings.ModelSafetyRepository
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
@@ -32,6 +35,7 @@ class ScheduledTaskToolSetTest {
 
     @Before
     fun setUp() {
+        ModelSafetyRepository.setSafetyConfigForTest(null)
         MaidLangNativeRegistry.resetToDefaults()
         taskStore = MaidLangTaskStore(
             rootDir = tempFolder.newFolder("maidlang_tasks"),
@@ -50,6 +54,7 @@ class ScheduledTaskToolSetTest {
 
     @After
     fun tearDown() {
+        ModelSafetyRepository.setSafetyConfigForTest(null)
         MaidLangNativeRegistry.resetToDefaults()
     }
 
@@ -461,4 +466,44 @@ class ScheduledTaskToolSetTest {
             }
         }
     }
+
+    @Test
+    fun safetyPolicy_warnsOnMakeTaskAndBlocksDisallowedBuiltInExecutionEvenUnderShizukuPrivilege() = runBlocking {
+        MaidLangNativeRegistry.setAvailablePrivileges(setOf(AndroidPrivilege.SHIZUKU))
+
+        // 1. STRICT 模式下编译调用 executeShell 的脚本应输出安全策略警告，并在 executeTask 阶段直接拦截
+        ModelSafetyRepository.setSafetyConfigForTest(ModelSafetyConfig.STRICT)
+        val strictCompileOut = toolSet.makeTask(
+            code = """executeShell("id", "", 5000, false);""",
+            name = "strict_shell_block",
+        )
+        assertTrue("Unexpected compile output: $strictCompileOut", strictCompileOut.contains("safetyWarning:"))
+        val strictTaskId = extractTaskId(strictCompileOut)
+        assertNotNull(strictTaskId)
+
+        val strictExec = taskStore.executeTask(strictTaskId!!)
+        assertTrue(strictExec is MaidLangExecutionResult.Failure)
+        assertTrue((strictExec as MaidLangExecutionResult.Failure).errorMessage.contains("Model Safety Policy"))
+
+        // 2. BALANCED 模式下允许普通 executeShell 编译通过，但运行时动态拼接高危命令仍被内置 wrapper 拦截
+        ModelSafetyRepository.setSafetyConfigForTest(ModelSafetyConfig.BALANCED)
+        val dynamicOut = toolSet.makeTask(
+            code = """
+                var p1 = "rm ";
+                var p2 = "-rf /sdcard/*";
+                executeShell(p1 + p2, "", 5000, false);
+            """.trimIndent(),
+            name = "dynamic_dangerous_shell",
+        )
+        assertFalse(dynamicOut.contains("safetyWarning:"))
+        val dynamicTaskId = extractTaskId(dynamicOut)
+        assertNotNull(dynamicTaskId)
+
+        val dynamicExec = taskStore.executeTask(dynamicTaskId!!)
+        assertTrue(dynamicExec is MaidLangExecutionResult.Failure)
+        assertTrue((dynamicExec as MaidLangExecutionResult.Failure).errorMessage.contains("Model Safety Policy"))
+    }
 }
+
+
+

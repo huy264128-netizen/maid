@@ -34,6 +34,7 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.Dns
 import top.aaa000111.maid.provider.LlmProvider
+import top.aaa000111.maid.search.PublicUrlGuard
 
 internal data class ImageGenRequest(
     val modelId: String,
@@ -154,9 +155,11 @@ internal class ImageGenProvider(
     private suspend fun downloadImage(rawUrl: String): ByteArray {
         val url = try { URI(rawUrl) } catch (_: Exception) { error("Invalid generated image URL") }
         val host = url.host.orEmpty().trimEnd('.')
-        require(url.scheme.equals("https", ignoreCase = true) &&
-            host.contains('.') && host.substringAfterLast('.').any(Char::isLetter) && !host.contains(':') &&
-            url.userInfo == null && url.port in listOf(-1, 443)
+        require(
+            url.scheme.equals("https", ignoreCase = true) &&
+                !PublicUrlGuard.isDisallowedHostSyntax(rawUrl) &&
+                host.contains('.') && host.substringAfterLast('.').any(Char::isLetter) && !host.contains(':') &&
+                url.userInfo == null && url.port in listOf(-1, 443),
         ) { "Generated image URL must use public HTTPS" }
         return downloadClient.prepareGet(url.toASCIIString()).execute { response ->
             check(response.status.isSuccess()) { "Image download failed (HTTP ${response.status.value})" }
@@ -221,21 +224,12 @@ private object ImageGenHttpClients {
                 if (publicDownload) {
                     proxy(Proxy.NO_PROXY)
                     dns(object : Dns {
-                        override fun lookup(hostname: String): List<InetAddress> = Dns.SYSTEM.lookup(hostname).also { addresses ->
-                            if (addresses.any { address ->
-                                    val bytes = address.address
-                                    val first = bytes[0].toInt() and 255
-                                    val second = bytes[1].toInt() and 255
-                                    address.isAnyLocalAddress || address.isLoopbackAddress ||
-                                        address.isLinkLocalAddress || address.isSiteLocalAddress ||
-                                        address.isMulticastAddress || if (bytes.size == 4) {
-                                            first == 0 || first >= 224 || (first == 100 && second in 64..127)
-                                        } else {
-                                            first and 0xe0 != 0x20
-                                        }
+                        override fun lookup(hostname: String): List<InetAddress> =
+                            Dns.SYSTEM.lookup(hostname).also { addresses ->
+                                if (addresses.isEmpty() || addresses.any(PublicUrlGuard::isDisallowedAddress)) {
+                                    throw UnknownHostException("Image download target must be public")
                                 }
-                            ) throw UnknownHostException("Image download target must be public")
-                        }
+                            }
                     })
                 }
             }

@@ -30,7 +30,7 @@ enum class ProotSearXngPhase {
 }
 
 /**
- * PRoot 本机托管 SearXNG 状态快照（默认完全不常驻，仅按需查询/安装/启停）。
+ * PRoot 本机托管 SearXNG 状态快照。
  */
 data class ProotSearXngStatus(
     val isProotAvailable: Boolean = false,
@@ -43,9 +43,9 @@ data class ProotSearXngStatus(
 )
 
 /**
- * 可选的 PRoot 本机 SearXNG 进程与安装管理器：
- * - 默认零驻留、零后台进程，不主动安装也不自动占用内存；
- * - 仅当用户在「设置 -> 联网调研与 SearXNG」中主动安装/启动，或开启「本机 PRoot 托管 + 按需拉起」时运行；
+ * PRoot 本机 SearXNG 进程与安装管理器：
+ * - 应用启动时默认在后台准备安装并启动，后续搜索可按需重新拉起；
+ * - 设置页提供运行状态、日志与失败重试，服务固定为本机自动托管；
  * - 生成极简单机 `settings.yml`（关闭 `limiter` 免 Redis/Valkey、开启 `html` 与 `json`、绑定 `127.0.0.1:<port>`），
  *   通过纯 Python `waitress-serve` 托管，并持有宿主机 [Process] 句柄以便随时可靠停止与释放内存。
  */
@@ -512,25 +512,40 @@ object ProotSearXngManager {
 
     internal fun buildInstallCommand(port: Int, secretKey: String): String {
         val yaml = buildSettingsYaml(port = port, secretKey = secretKey)
+        val sourceDir = "$INSTALL_DIR_POSIX/searxng"
+        val venvDir = "$INSTALL_DIR_POSIX/venv"
         return """
             set -e
             export DEBIAN_FRONTEND=noninteractive
-            if command -v apt-get >/dev/null 2>&1; then
-              apt-get update -y
-              apt-get install -y --no-install-recommends python3 python3-venv python3-pip git ca-certificates build-essential python3-dev libxml2-dev libxslt1-dev zlib1g-dev libffi-dev
+            if ! command -v apt-get >/dev/null 2>&1; then
+              echo "Debian APT is unavailable; use a Debian rootfs with apt-get and dpkg installed" >&2
+              exit 10
             fi
+
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              python3 python3-dev python3-venv python3-pip python3-babel python-is-python3 \
+              git ca-certificates build-essential libxml2-dev libxslt1-dev zlib1g-dev libffi-dev libssl-dev
+
             mkdir -p $INSTALL_DIR_POSIX
-            if [ ! -d "$INSTALL_DIR_POSIX/venv" ]; then
-              python3 -m venv "$INSTALL_DIR_POSIX/venv"
+            if [ ! -x "$venvDir/bin/python" ]; then
+              rm -rf "$venvDir"
+              python3 -m venv "$venvDir"
             fi
-            "$INSTALL_DIR_POSIX/venv/bin/pip" install --upgrade pip setuptools wheel
-            "$INSTALL_DIR_POSIX/venv/bin/pip" install waitress
-            "$INSTALL_DIR_POSIX/venv/bin/pip" install --no-build-isolation "git+https://github.com/searxng/searxng.git@master"
+            "$venvDir/bin/pip" install --upgrade pip setuptools wheel
+            "$venvDir/bin/pip" install --upgrade pyyaml msgspec typing-extensions pybind11 waitress
+
+            if [ ! -f "$sourceDir/setup.py" ]; then
+              rm -rf "$sourceDir"
+              git clone --depth 1 https://github.com/searxng/searxng.git "$sourceDir"
+            fi
+            cd "$sourceDir"
+            "$venvDir/bin/pip" install --use-pep517 --no-build-isolation -e .
+            "$venvDir/bin/pip" check
+
             cat << 'MAID_SEARXNG_EOF' > "$INSTALL_DIR_POSIX/settings.yml"
-            $yaml
-            MAID_SEARXNG_EOF
-            echo "MAID_SEARXNG_INSTALL_OK"
-        """.trimIndent()
+        """.trimIndent() + "\n" + yaml +
+            "MAID_SEARXNG_EOF\necho \"MAID_SEARXNG_INSTALL_OK\"\n"
     }
 
     internal fun buildLaunchCommand(port: Int): String =

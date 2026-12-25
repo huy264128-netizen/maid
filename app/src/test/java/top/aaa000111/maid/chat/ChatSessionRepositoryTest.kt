@@ -1,6 +1,8 @@
 package top.aaa000111.maid.chat
 
+import android.app.Application
 import ai.koog.agents.core.tools.ToolDescriptor
+import java.io.File
 import ai.koog.prompt.dsl.ModerationResult
 import ai.koog.prompt.dsl.Prompt
 import ai.koog.prompt.executor.model.PromptExecutor
@@ -524,4 +526,44 @@ class ChatSessionRepositoryTest {
         assertEquals("项目计划书.pdf", restored.attachments.single().fileName)
         assertEquals(listOf(fileCard), restored.items)
     }
+
+    @Test
+    fun defaultAttachmentStorage_isolatesUnderSubdirProtectsReservedDirsAndSupportsLegacyFallback() {
+        val fakeFilesDir = tempFolder.newFolder("fake_app_files")
+        val fakeContext = object : Application() {
+            override fun getFilesDir(): File = fakeFilesDir
+        }
+        try {
+            SessionAttachmentStorage.resetForTest()
+            SessionAttachmentStorage.init(fakeContext)
+
+            // 1. 默认生产根目录隔离在 filesDir/session_attachments 下
+            val root = SessionAttachmentStorage.internalRootDirOrNull()
+            assertEquals(File(fakeFilesDir, "session_attachments").absolutePath, root?.absolutePath)
+
+            // 2. 即便 sessionId 与应用关键目录同名（如 rootfs），也不会指向 filesDir/rootfs，删除会话也不会波及 filesDir/rootfs
+            val realRootfsDir = File(fakeFilesDir, "rootfs").apply { mkdirs() }
+            val markerInRootfs = File(realRootfsDir, "bin_sh").apply { writeText("keep") }
+            val reservedSessionDir = SessionAttachmentStorage.sessionDir("rootfs")!!
+            assertNotEquals(realRootfsDir.canonicalPath, reservedSessionDir.canonicalPath)
+            SessionAttachmentStorage.deleteSessionInternalFiles("rootfs")
+            assertTrue(markerInRootfs.exists())
+
+            // 3. 兼容旧版 filesDir/<sessionId>/file_1 的读取识别与清理
+            val legacyDir = File(fakeFilesDir, "legacy_sess_1").apply { mkdirs() }
+            val legacyFile = File(legacyDir, "file_1").apply { writeText("legacy-payload") }
+            assertTrue(
+                SessionAttachmentStorage.isAlreadyInInternalSessionDir(
+                    rawUri = legacyFile.toURI().toString(),
+                    sessionId = "legacy_sess_1",
+                ),
+            )
+            SessionAttachmentStorage.deleteSessionInternalFiles("legacy_sess_1")
+            assertFalse(legacyDir.exists())
+        } finally {
+            SessionAttachmentStorage.resetForTest()
+        }
+    }
 }
+
+

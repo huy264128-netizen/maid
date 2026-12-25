@@ -74,5 +74,10 @@ abstract class AgentManager(
         }
     }
 
+    /** 逐个取消当前 Manager 表内尚未完成的任务。 */
+    fun cancelTasks() {
+        tasks.values.forEach { it.cancel() }
+    }
+
     fun asToolRegistry(): ToolRegistry = ToolRegistry { tools(this@AgentManager) }
 }

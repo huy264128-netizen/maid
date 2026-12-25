@@ -5,16 +5,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import top.aaa000111.maid.search.engines.ArxivSearchEngine
-import top.aaa000111.maid.search.engines.BingSearchEngine
-import top.aaa000111.maid.search.engines.BraveSearchEngine
-import top.aaa000111.maid.search.engines.CnBingSearchEngine
-import top.aaa000111.maid.search.engines.DuckDuckGoSearchEngine
 import top.aaa000111.maid.search.engines.GitHubSearchEngine
 import top.aaa000111.maid.search.engines.HackerNewsSearchEngine
-import top.aaa000111.maid.search.engines.MojeekSearchEngine
-import top.aaa000111.maid.search.engines.QwantLiteSearchEngine
 import top.aaa000111.maid.search.engines.SearXngSearchEngine
-import top.aaa000111.maid.search.engines.WikipediaSearchEngine
 
 /**
  * 多引擎分类路由与聚合调度器：
@@ -231,12 +224,11 @@ class SearchEngineRouter(
 
     companion object {
         /**
-         * 创建默认搜索引擎路由器（11 个干净引擎，涵盖 5 大垂直/通用分类，不含百度）：
-         * - GENERAL_WEB: SearXNG (自定义) / DuckDuckGo / Brave / Bing / CN Bing / Qwant Lite / Mojeek
+         * 创建默认搜索引擎路由器（本机 SearXNG 与 3 个结构化接口）：
+         * - GENERAL_WEB: SearXNG JSON（百科检索通过限定 Wikipedia 站点完成）
          * - ACADEMIC: arXiv
          * - DEVELOPER: GitHub Search (repos & issues)
          * - TECH_COMMUNITY: Hacker News
-         * - ENCYCLOPEDIA: Wikipedia
          */
         fun createDefault(
             httpClient: SearchHttpClient = KtorSearchHttpClient.createDefault(),
@@ -260,20 +252,12 @@ class SearchEngineRouter(
             val defaultEngines = listOf(
                 // GENERAL_WEB
                 searxngEngine,
-                DuckDuckGoSearchEngine(httpClient = httpClient, defaultFilter = filter),
-                BraveSearchEngine(httpClient = httpClient, defaultFilter = filter),
-                BingSearchEngine(httpClient = httpClient, defaultFilter = filter),
-                CnBingSearchEngine(httpClient = httpClient, defaultFilter = filter),
-                QwantLiteSearchEngine(httpClient = httpClient, defaultFilter = filter),
-                MojeekSearchEngine(httpClient = httpClient, defaultFilter = filter),
                 // ACADEMIC
                 ArxivSearchEngine(httpClient = httpClient, defaultFilter = filter),
                 // DEVELOPER
                 GitHubSearchEngine(httpClient = httpClient, defaultFilter = filter),
                 // TECH_COMMUNITY
                 HackerNewsSearchEngine(httpClient = httpClient, defaultFilter = filter),
-                // ENCYCLOPEDIA
-                WikipediaSearchEngine(httpClient = httpClient, defaultFilter = filter),
             )
             return SearchEngineRouter(
                 engines = defaultEngines,

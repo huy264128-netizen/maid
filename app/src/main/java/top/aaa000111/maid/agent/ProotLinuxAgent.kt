@@ -22,6 +22,7 @@ import ai.koog.prompt.llm.LLModel
 import ai.koog.prompt.message.Attachment
 import ai.koog.prompt.message.Message
 import ai.koog.prompt.params.LLMParams
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import top.aaa000111.maid.chat.ChatSession
 import top.aaa000111.maid.chat.ChatSessionContext
@@ -178,7 +179,12 @@ class ProotLinuxAgent(
 
         val resolvedMaxIterations = resolveMaxIterations()
         val effectiveSystemPrompt = buildEffectiveSystemPrompt(
-            baseSystemPrompt = systemPrompt + taskSkillGuidance(),
+            baseSystemPrompt = systemPrompt + taskSkillGuidance(
+                intentQuery = listOf(normalizedTask, context.trim())
+                    .filter { it.isNotEmpty() }
+                    .joinToString("\n"),
+                agentType = "LINUX",
+            ),
             sessionId = sessionId,
             suggestedWorkingDirDisplay = suggestedWorkingDirDisplay,
             suggestedWorkingDirPosix = suggestedWorkingDirPosix,
@@ -227,7 +233,9 @@ class ProotLinuxAgent(
                 agent.run(formattedTaskPrompt)
             }
         } finally {
-            runCatching { agent.close() }
+            withContext(NonCancellable) {
+                runCatching { agent.close() }
+            }
         }
         val commandsDelta = (terminalToolSet.executedCommandCount() - commandsBefore).coerceAtLeast(0)
 

@@ -15,6 +15,9 @@ object Asr {
     private val recognitionMutex = Mutex()
     private var loadedModel: Pair<File, OfflineRecognizer>? = null
 
+    @Volatile
+    private var pendingRelease: Boolean = false
+
     /**
      * Transcribes one clip of mono PCM, normalized to [-1, 1], at [sampleRate] Hz.
      * Keep [samples] unchanged until this call returns.
@@ -34,18 +37,48 @@ object Asr {
 
         val directory = modelDirectory.canonicalFile
         recognitionMutex.withLock {
-            ensureActive()
-            val recognizer = recognizerFor(directory)
-            ensureActive()
-            val stream = recognizer.createStream()
             try {
-                stream.acceptWaveform(samples, sampleRate)
-                recognizer.decode(stream)
-                recognizer.getResult(stream).text.trim()
+                ensureActive()
+                val recognizer = recognizerFor(directory)
+                ensureActive()
+                val stream = recognizer.createStream()
+                try {
+                    stream.acceptWaveform(samples, sampleRate)
+                    recognizer.decode(stream)
+                    recognizer.getResult(stream).text.trim()
+                } finally {
+                    stream.release()
+                }
             } finally {
-                stream.release()
+                if (pendingRelease) {
+                    pendingRelease = false
+                    releaseLoadedModelLocked()
+                }
             }
         }
+    }
+
+    /**
+     * Releases the cached native SenseVoice [OfflineRecognizer] immediately if idle,
+     * or defers release until the active transcription finishes.
+     */
+    fun release() {
+        if (recognitionMutex.tryLock()) {
+            try {
+                pendingRelease = false
+                releaseLoadedModelLocked()
+            } finally {
+                recognitionMutex.unlock()
+            }
+        } else {
+            pendingRelease = true
+        }
+    }
+
+    private fun releaseLoadedModelLocked() {
+        val previous = loadedModel
+        loadedModel = null
+        runCatching { previous?.second?.release() }
     }
 
     private fun recognizerFor(directory: File): OfflineRecognizer {
@@ -73,9 +106,7 @@ object Asr {
                 numThreads = 2,
             ),
         )
-        val previous = loadedModel
-        loadedModel = null
-        previous?.second?.release()
+        releaseLoadedModelLocked()
         return OfflineRecognizer(config = config).also { loadedModel = directory to it }
     }
 }

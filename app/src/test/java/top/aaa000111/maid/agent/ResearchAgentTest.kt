@@ -70,17 +70,11 @@ class ResearchAgentTest {
                 maxBodyBytes: Long,
             ): HttpFetchResponse {
                 return when {
-                    url.contains("html.duckduckgo.com") -> HttpFetchResponse(
+                    url.startsWith("https://search.example.org") -> HttpFetchResponse(
                         statusCode = 200,
                         finalUrl = url,
-                        body = """
-                            <html><body>
-                              <div class="result web-result">
-                                <a class="result__a" href="https://example.org/litert-lm-release">LiteRT-LM 0.19 Release Notes</a>
-                                <a class="result__snippet">LiteRT-LM adds on-device Gemma and LFM2.5 support.</a>
-                              </div>
-                            </body></html>
-                        """.trimIndent(),
+                        body = """{"results":[{"title":"LiteRT-LM 0.19 Release Notes","url":"https://example.org/litert-lm-release","content":"LiteRT-LM adds on-device Gemma and LFM2.5 support."}]}""",
+                        contentType = "application/json",
                     )
                     url.contains("export.arxiv.org") -> HttpFetchResponse(
                         statusCode = 200,
@@ -130,7 +124,7 @@ class ResearchAgentTest {
             httpClient = fakeHttp,
             ownsHttpClient = false,
             filter = RuleOnlySearchResultFilter,
-            searxngBaseUrlProvider = { null },
+            searxngBaseUrlProvider = { "https://search.example.org" },
         )
         val fetcher = WebPageFetcher(httpClient = fakeHttp)
         return router to fetcher

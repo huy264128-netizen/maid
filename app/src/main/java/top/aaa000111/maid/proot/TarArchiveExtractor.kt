@@ -20,6 +20,7 @@ import java.util.zip.GZIPInputStream
 object TarArchiveExtractor {
 
     private const val TAR_BLOCK_SIZE = 512
+    private const val MAX_EXTENDED_HEADER_BYTES = 1024L * 1024L
 
     data class ExtractStats(
         val extractedFiles: Int,
@@ -348,6 +349,7 @@ object TarArchiveExtractor {
     }
 
     private fun writeEntryPayloadToFile(stream: InputStream, size: Long, outFile: File) {
+        require(size >= 0L) { "Negative tar entry size ($size) for ${outFile.name}" }
         val buffer = ByteArray(16 * 1024)
         var remaining = size
         FileOutputStream(outFile).use { out ->
@@ -365,7 +367,10 @@ object TarArchiveExtractor {
     }
 
     private fun readEntryPayloadAsString(stream: InputStream, size: Long): String {
-        val byteSize = size.coerceAtLeast(0L).toInt()
+        require(size in 0L..MAX_EXTENDED_HEADER_BYTES) {
+            "Tar extended header size out of bounds ($size bytes, max $MAX_EXTENDED_HEADER_BYTES)"
+        }
+        val byteSize = size.toInt()
         val data = ByteArray(byteSize)
         val read = readFullyOrEof(stream, data)
         if (read < byteSize) {
@@ -376,6 +381,7 @@ object TarArchiveExtractor {
     }
 
     private fun skipEntryPayload(stream: InputStream, size: Long) {
+        if (size <= 0L) return
         var remaining = size + computePaddingBytes(size)
         val discard = ByteArray(8 * 1024)
         while (remaining > 0L) {

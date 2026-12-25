@@ -72,6 +72,15 @@ JVM 测试位于 `app/src/test/java/top/aaa000111/maid/`，覆盖 Agent、会话
 
 设备端测试位于 `app/src/androidTest/`，现有覆盖有限。单元测试通过不能替代真实设备上的授权、截图、输入注入、GPU 推理和终端验证。
 
+本机 SearXNG 固定自动开启。设备测试通过 Application 的正常启动流程等待服务就绪，验证固定配置、配置接口、默认搜索路由和非空搜索结果。它默认跳过，需传入 `searxngStartup=true`；启动流程可能在现有 Debian rootfs 中安装 APT/Python 依赖。测试结束只停止服务，保留应用、rootfs 和 SearXNG 安装文件。手动覆盖安装 APK 可保留设备上的应用数据：
+
+```bash
+./gradlew :app:assembleDebug :app:assembleDebugAndroidTest
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb shell am instrument -w -r -e class top.aaa000111.maid.search.ProotSearXngDeviceTest#startupDefaultsStartLocalSearch -e searxngStartup true top.aaa000111.maid.test/androidx.test.runner.AndroidJUnitRunner
+```
+
 纯文档修改只需核对命令、代码路径与相对链接，不要求重新运行整套测试。新增功能或修复行为时运行对应测试；涉及资源或构建配置时至少构建 Debug APK，并按影响范围补充 Lint 或设备验证。
 
 ## 固定提示词

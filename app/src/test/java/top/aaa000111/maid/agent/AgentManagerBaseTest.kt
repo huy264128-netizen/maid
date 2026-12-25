@@ -93,4 +93,51 @@ class AgentManagerBaseTest {
             "waitPlannerTask", "waitResearchTask", "waitDeviceTask", "waitLinuxTask", "waitChatTask",
         )))
     }
+
+    @Test fun cancelTasksCancelsInFlightTasksDirectlyWithoutAffectingCompletedTasks() = runBlocking {
+        val manager = ProbeManager()
+        val doneId = manager.start { "already done" }
+        assertEquals("already done", withTimeout(5_000) { manager.waitTask(doneId) })
+
+        val started1 = CompletableDeferred<Unit>()
+        val started2 = CompletableDeferred<Unit>()
+        val cancelled1 = CompletableDeferred<Unit>()
+        val cancelled2 = CompletableDeferred<Unit>()
+        val never = CompletableDeferred<Unit>()
+
+        val running1 = manager.start {
+            started1.complete(Unit)
+            try {
+                never.await()
+                "unexpected-1"
+            } finally {
+                cancelled1.complete(Unit)
+            }
+        }
+        val running2 = manager.start {
+            started2.complete(Unit)
+            try {
+                never.await()
+                "unexpected-2"
+            } finally {
+                cancelled2.complete(Unit)
+            }
+        }
+
+        withTimeout(5_000) {
+            started1.await()
+            started2.await()
+        }
+
+        manager.cancelTasks()
+
+        withTimeout(5_000) {
+            cancelled1.await()
+            cancelled2.await()
+        }
+        assertTrue(manager.waitTask(running1).startsWith("Task cancelled:"))
+        assertTrue(manager.waitTask(running2).startsWith("Task cancelled:"))
+        assertEquals("already done", manager.waitTask(doneId))
+    }
 }
+

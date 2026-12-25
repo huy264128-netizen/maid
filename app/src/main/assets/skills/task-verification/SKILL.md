@@ -1,6 +1,27 @@
 ---
 name: task-verification
 description: 任务结果验证与失败排查，适用于设备操作、文件处理和多步任务的完成检查。
+triggers:
+  - 检查任务结果
+  - 检查 成功
+  - 验证结果
+  - 验证 成功
+  - 确认是否成功
+  - 确认 成功
+  - 排查失败
+  - 排查 失败
+  - 为什么失败
+  - 核对执行结果
+  - 核对 结果
+  - verify task result
+  - check if succeeded
+  - troubleshoot failure
+negative_triggers:
+  - 写单元测试
+  - 编写测试用例
+  - 写一段验证代码
+tags: [verification, troubleshooting, checklist]
+agents: [CHAT, PLANNER, DEVICE, LINUX, RESEARCH, BROWSER]
 ---
 
 # 任务结果验证

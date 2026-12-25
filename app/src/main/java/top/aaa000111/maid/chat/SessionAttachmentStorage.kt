@@ -30,6 +30,18 @@ data class SessionFileTransferResult(
  */
 object SessionAttachmentStorage {
 
+    const val DEFAULT_ATTACHMENTS_SUBDIR = "session_attachments"
+
+    private val reservedAppDirNames: Set<String> = setOf(
+        "rootfs",
+        "maid_sessions",
+        "koog_memory",
+        "tiny_models",
+        "datastore",
+        "maidlang_tasks",
+        DEFAULT_ATTACHMENTS_SUBDIR,
+    )
+
     private val imageExtensions: Set<String> = setOf(
         "png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "avif",
     )
@@ -75,13 +87,23 @@ object SessionAttachmentStorage {
 
     fun internalRootDirOrNull(): File? {
         customInternalRootDir?.let { return it }
-        return runCatching { appContext?.filesDir }.getOrNull()
+        val filesDir = runCatching { appContext?.filesDir }.getOrNull() ?: return null
+        return File(filesDir, DEFAULT_ATTACHMENTS_SUBDIR)
     }
 
     fun sessionDir(sessionId: String, rootDir: File? = internalRootDirOrNull()): File? {
         val base = rootDir ?: return null
-        val safeSession = sanitizeSegment(sessionId).ifEmpty { "default_session" }
-        return File(base, safeSession)
+        return File(base, safeSessionSegment(sessionId))
+    }
+
+    private fun legacySessionDirOrNull(sessionId: String): File? {
+        if (customInternalRootDir != null) return null
+        val filesDir = runCatching { appContext?.filesDir }.getOrNull() ?: return null
+        val cleaned = sanitizeSegment(sessionId)
+        if (cleaned.isEmpty() || cleaned.lowercase(Locale.ROOT) in reservedAppDirNames) {
+            return null
+        }
+        return File(filesDir, cleaned)
     }
 
     fun targetInternalFile(
@@ -95,7 +117,7 @@ object SessionAttachmentStorage {
     }
 
     /**
-     * 判断给定 [rawUri] 是否已经位于当前会话的内部目录 `<internalRoot>/<sessionId>/` 下。
+     * 判断给定 [rawUri] 是否已经位于当前会话的内部目录 `<internalRoot>/<sessionId>/`（或旧版 `<filesDir>/<sessionId>/`）下。
      */
     fun isAlreadyInInternalSessionDir(
         rawUri: String,
@@ -104,13 +126,27 @@ object SessionAttachmentStorage {
     ): Boolean {
         val sessionDirectory = sessionDir(sessionId = sessionId, rootDir = rootDir) ?: return false
         val localFile = resolveLocalFileOrNull(rawUri) ?: return false
-        val sessionCanonical = runCatching { sessionDirectory.canonicalPath }
-            .getOrDefault(sessionDirectory.absolutePath)
-            .trimEnd(File.separatorChar)
         val fileCanonical = runCatching { localFile.canonicalPath }
             .getOrDefault(localFile.absolutePath)
-        return (fileCanonical == sessionCanonical) ||
-            fileCanonical.startsWith("$sessionCanonical${File.separator}")
+        if (isInsideDirectory(fileCanonical, sessionDirectory)) {
+            return true
+        }
+        val defaultRoot = internalRootDirOrNull()
+        if (defaultRoot != null && rootDir?.absolutePath == defaultRoot.absolutePath) {
+            val legacyDir = legacySessionDirOrNull(sessionId)
+            if (legacyDir != null && isInsideDirectory(fileCanonical, legacyDir)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isInsideDirectory(fileCanonicalPath: String, directory: File): Boolean {
+        val dirCanonical = runCatching { directory.canonicalPath }
+            .getOrDefault(directory.absolutePath)
+            .trimEnd(File.separatorChar)
+        return fileCanonicalPath == dirCanonical ||
+            fileCanonicalPath.startsWith("$dirCanonical${File.separator}")
     }
 
     /**
@@ -305,7 +341,7 @@ object SessionAttachmentStorage {
     }
 
     /**
-     * 删除指定会话在内部目录 `<internalRoot>/<sessionId>` 下保存的所有附件文件。
+     * 删除指定会话在内部目录 `<internalRoot>/<sessionId>`（及旧版 `<filesDir>/<sessionId>`）下保存的所有附件文件。
      */
     fun deleteSessionInternalFiles(
         sessionId: String,
@@ -315,6 +351,13 @@ object SessionAttachmentStorage {
         runCatching {
             if (dir.exists()) {
                 dir.deleteRecursively()
+            }
+        }
+        val defaultRoot = internalRootDirOrNull()
+        if (defaultRoot != null && rootDir?.absolutePath == defaultRoot.absolutePath) {
+            val legacyDir = legacySessionDirOrNull(sessionId)
+            if (legacyDir != null && legacyDir.exists()) {
+                runCatching { legacyDir.deleteRecursively() }
             }
         }
     }
@@ -349,6 +392,15 @@ object SessionAttachmentStorage {
             }
         }
         return File(trimmed)
+    }
+
+    private fun safeSessionSegment(raw: String): String {
+        val cleaned = sanitizeSegment(raw).ifEmpty { "default_session" }
+        return if (cleaned.lowercase(Locale.ROOT) in reservedAppDirNames) {
+            "sess_$cleaned"
+        } else {
+            cleaned
+        }
     }
 
     internal fun sanitizeSegment(raw: String): String {

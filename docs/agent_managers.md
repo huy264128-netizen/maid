@@ -42,13 +42,13 @@ val taskId = manager.executeResearchTask(topic = "主题 A")
 val result: String = manager.waitResearchTask(taskId)
 ```
 
-ChatAgent 挂载 Planner 和 Research Manager，PlannerAgent 挂载 Device、Linux 和 Research Manager。Android 运行时中，两者也挂载 Browser Use Manager。内部 Agent 只挂载其需要的下游工具，不把自己的 Manager 注册给自己。
+ChatAgent 的任务路径挂载 Planner 和 Research Manager，PlannerAgent 挂载 Device、Linux 和 Research Manager。Android 运行时中，两者也挂载 Browser Use Manager。内部 Agent 只挂载其需要的下游工具，不把自己的 Manager 注册给自己。
 
 每次构造上层 Agent 的工具集时创建对应 Manager，ID 只属于同一个 Manager 实例。模型需在依赖结果、推进检查点或汇报完成前调用对应等待工具；不能把 ID 当作结论，也不能在下一轮重新创建 Manager 后继续使用旧 ID。
 
 ## 图片生成任务
 
-ChatAgent 在单轮内持有 `ImageGenAgentManager`，Planner 在同一次规划的各检查点共享同一个实例。`listImageGenTargets` 读取本地已配置的服务商、自定义档案和默认模型。模型选择页可配置默认图片服务商/端点与模型 ID；`generateImage` 的服务商和模型参数可以省略以使用默认值，也可以按任务覆盖。生成任务异步提交，`waitImageGeneration(taskId)` 成功时返回发起会话的图片附件 ID。图片沿用会话附件存储并显示为图片卡片。会话切换后任务继续，删除原会话后结果不会交付给其他会话。
+ChatAgent 在任务轮次内持有 `ImageGenAgentManager`，Planner 在同一次规划的各检查点共享同一个实例。`listImageGenTargets` 读取本地已配置的服务商、自定义档案和默认模型。模型选择页可配置默认图片服务商/端点与模型 ID；`generateImage` 的服务商和模型参数可以省略以使用默认值，也可以按任务覆盖。生成任务异步提交，`waitImageGeneration(taskId)` 成功时返回发起会话的图片附件 ID。图片沿用会话附件存储并显示为图片卡片。会话切换后任务继续，删除原会话后结果不会交付给其他会话。
 
 ## 虚拟显示器任务
 
@@ -56,17 +56,19 @@ Planner 在同一次规划的各个检查点中共同使用一个 `VirtualDispla
 
 创建前须取得 Shizuku 授权。Shizuku UserService 持有 Agent 的受信任显示器，并检查自身的 `ADD_TRUSTED_DISPLAY` 权限。设备还需支持多显示器 Activity、输入注入与跨显示器启动。Agent 仅操作绑定显示器。除启动 Activity 和注入输入外，`dumpVirtualDisplayUi` 通过 Shizuku 读取该屏的可见 UI 树，`inspectVirtualDisplay` 把该屏的截图交给当前配置的快速视觉模型。截图走内存传递。Activity 启动仍受模型安全设置和 Android 的多显示器规则约束。
 
-## 内存归属
+## 内存归属与取消边界
 
 任务表保留已完成结果，直到 Manager 不再被引用。不设过期、结果分页、历史淘汰、全局登记、统一关闭或持久任务队列。
 
-启动任务不绑定本次启动工具的 Job，因此工具返回、调用方结束或某个等待者取消都不会自动取消它。运行中的协程可以继续持有其需要的对象；执行结束且外部引用释放后，Manager 与表内结果由 GC 回收。若调用方有意长期持有 Manager，结果也会保留相同时间。
+启动任务不绑定本次启动工具调用的瞬时 Job，因此启动工具提前返回或某个等待者取消都不会中断正在执行的任务。当持有该 Manager 的上层执行单元（如单轮 `ChatAgent`、单个 `PlannerAgent` 检查点、整次 `PlannerLifecycleManager` 规划或单次 `ResearchAgent` 调研）结束或因用户停止而被取消时，其 `finally` 块会调用 `AgentManager.cancelTasks()` 逐个取消表内尚未完成的子任务，防止已退出的轮次遗留后台任务继续占用设备锁、终端或网络。执行结束且外部引用释放后，Manager 与表内结果由 GC 回收；若调用方有意长期持有 Manager 而不调用 `cancelTasks()`，任务与结果也会保留相同生命周期。
 
-进程死亡会丢失任务表和结果，不自动重放设备操作。聊天界面的停止仍取消当前聊天 turn，不负责清理已提交的独立工具任务。
+进程死亡会丢失任务表和结果，不自动重放设备操作。
 
 ## 内部同步调用与证据
 
-聊天 UI 继续调用 `ChatAgentManager.chatWithDetails`，在 ChatTaskDispatcher 的原有协程里执行并返回 ChatAgentReply。内部 `runPlan`、`execute`、`research`、`runTask` 仍可直接返回结构化业务结果；它们不额外建立一套通用任务句柄。
+普通输入由 `ChatTaskDispatcher.submitMessage` 进入 `ChatAgentManager.chatWithDetails` 的内部重载。在原有协程里显式传入 `ConversationTurn` 并返回 `ChatAgentReply`。普通对话使用[单轮循环](maid-agent-loop-contract.md)，不构造上述任务 Manager，也不会将本轮标识解释为 Manager 的任务 ID。明确选择「任务」的输入和原程序化任务入口继续使用已有的 Koog 工具与等待方式。
+
+内部 `runPlan`、`execute`、`research`、`runTask` 仍可直接返回结构化业务结果；它们不额外建立一套通用任务句柄。
 
 异步任务继承提交时的会话和技能上下文，在实际执行期间建立子任务证据，保留父任务 ID 和 turnId。启动工具本身的 RETURNED 只表示已返回 ID，子任务完成由自己的执行证据记录；不会因启动工具提前返回而把子任务提前标记为 COMPLETED。任务结果正文仍只留在内存，不写入 P0 证据仓库。
 

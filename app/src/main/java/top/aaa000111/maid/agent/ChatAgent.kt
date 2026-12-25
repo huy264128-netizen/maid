@@ -2,6 +2,13 @@ package top.aaa000111.maid.agent
 
 import top.aaa000111.maid.prompt.PromptResources
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import top.aaa000111.maid.agent.loop.ConversationHistory
+import top.aaa000111.maid.agent.loop.ConversationPrompt
+import top.aaa000111.maid.agent.loop.ConversationTurn
+import top.aaa000111.maid.agent.loop.context.ChatContextBuilder
+import top.aaa000111.maid.provider.forConversationRequest
+import top.aaa000111.maid.rag.HotWindowSlice
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -29,11 +36,14 @@ import ai.koog.agents.memory.model.Fact
 import ai.koog.agents.memory.model.MemoryScope
 import ai.koog.agents.memory.model.MemorySubject
 import ai.koog.agents.memory.prompts.MemoryPrompts
+import ai.koog.prompt.dsl.Prompt
 import ai.koog.prompt.executor.model.PromptExecutor
+import ai.koog.prompt.message.ResponseMetaInfo
 import ai.koog.prompt.llm.LLModel
 import ai.koog.prompt.message.Attachment
 import ai.koog.prompt.message.Message
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.androidtool.ToolsetPermissionCatalog
@@ -50,6 +60,9 @@ import top.aaa000111.maid.provider.LlmProvider
 import top.aaa000111.maid.provider.ModelConfigRepository
 import top.aaa000111.maid.provider.ModelRole
 import top.aaa000111.maid.provider.RoleModelSelection
+import top.aaa000111.maid.rag.ChatRagEngine
+import top.aaa000111.maid.rag.ChatRagManager
+import top.aaa000111.maid.rag.ChatRagToolSet
 import top.aaa000111.maid.settings.AgentStepConfig
 import top.aaa000111.maid.settings.AgentStepConfigRepository
 import top.aaa000111.maid.settings.PersonaRepository
@@ -103,6 +116,7 @@ class ChatAgent(
     private val maxIterationsProvider: (suspend () -> Int)? = null,
     private val temperature: Double = DEFAULT_TEMPERATURE,
     val defaultSession: ChatSession = ChatSession(title = ChatSession.DEFAULT_TITLE),
+    private val chatRagEngineProvider: (() -> ChatRagEngine?)? = null,
 ) {
 
     val manager: ChatAgentManager by lazy { ChatAgentManager(this) }
@@ -129,6 +143,7 @@ class ChatAgent(
         maxIterationsProvider: (suspend () -> Int)? = null,
         temperature: Double = DEFAULT_TEMPERATURE,
         defaultSession: ChatSession = ChatSession(title = ChatSession.DEFAULT_TITLE),
+        chatRagEngineProvider: (() -> ChatRagEngine?)? = null,
     ) : this(
         modelRoles = DEFAULT_MODEL_ROLES,
         modelBindingProvider = {
@@ -156,6 +171,7 @@ class ChatAgent(
         maxIterationsProvider = maxIterationsProvider,
         temperature = temperature,
         defaultSession = defaultSession,
+        chatRagEngineProvider = chatRagEngineProvider,
     )
 
     /**
@@ -192,6 +208,12 @@ class ChatAgent(
     suspend fun chatWithDetails(
         userInput: UserInput,
         session: ChatSession = defaultSession,
+    ): ChatAgentReply = chatWithDetails(userInput, session, conversation = null)
+
+    internal suspend fun chatWithDetails(
+        userInput: UserInput,
+        session: ChatSession,
+        conversation: ConversationTurn?,
     ): ChatAgentReply {
         val normalizedInput = userInput.normalized()
         require(!normalizedInput.isBlank) { "User message must not be blank" }
@@ -223,92 +245,90 @@ class ChatAgent(
 
                 val useDirectImageInput = resolveDirectImageInputMode()
 
-                var effectiveToolRegistry = mergeTools(
-                    base = toolRegistry,
-                    extra = session.asToolRegistry(),
-                )
-                effectiveToolRegistry = mergeTools(
-                    base = effectiveToolRegistry,
-                    extra = ToolRegistry {
-                        tools(ToolsetPermissionToolSet(session = session))
-                    },
-                )
-                if (plannerLifecycleManager != null) {
-                    effectiveToolRegistry = mergeTools(
-                        base = effectiveToolRegistry,
-                        extra = PlannerAgentManager(plannerLifecycleManager, session).asToolRegistry(),
+                val ragEngine = resolveChatRagEngine()
+                val hotWindowSlice = ragEngine?.windowPolicy?.sliceHistory(session.historySnapshot())
+                val taskTools = if (conversation == null) {
+                    prepareTaskTools(session, useDirectImageInput, ragEngine, hotWindowSlice)
+                } else null
+
+                val (llmUserText, directImageAttachments) = if (conversation != null) {
+                    ConversationPrompt.payload(
+                        session,
+                        normalizedInput,
+                        resolveImage = if (useDirectImageInput) {
+                            imageAttachmentResolver ?: VisionToolSet::resolveImageAttachment
+                        } else null,
+                    )
+                } else {
+                    prepareUserPromptPayload(
+                        input = normalizedInput,
+                        useDirectImageInput = useDirectImageInput,
+                        session = session,
+                        turnFileAttachments = turnFileAttachments,
+                        turnImageAttachments = turnImageAttachments,
                     )
                 }
-                if (researchAgent != null) {
-                    effectiveToolRegistry = mergeTools(
-                        base = effectiveToolRegistry,
-                        extra = ResearchAgentManager(researchAgent).asToolRegistry(),
-                    )
-                }
-                AppRuntime.createImageGenAgentManager(session)?.let { imageGen ->
-                    effectiveToolRegistry = mergeTools(effectiveToolRegistry, imageGen.asToolRegistry())
-                }
-                AppRuntime.createBrowserUseAgentManager()?.let { browserManager ->
-                    effectiveToolRegistry = mergeTools(effectiveToolRegistry, browserManager.asToolRegistry())
-                }
-                AppRuntime.createScheduledTaskToolSet()?.let { scheduledToolSet ->
-                    effectiveToolRegistry = mergeTools(
-                        base = effectiveToolRegistry,
-                        extra = ToolRegistry { tools(scheduledToolSet) },
-                    )
-                }
-                AppRuntime.createAlarmClockToolSet()?.let { alarmClockToolSet ->
-                    effectiveToolRegistry = mergeTools(
-                        base = effectiveToolRegistry,
-                        extra = ToolRegistry { tools(alarmClockToolSet) },
-                    )
-                }
-                val directImageToolSet = if (useDirectImageInput) {
-                    DirectImageReadToolSet(
-                        imageAttachmentResolver = imageAttachmentResolver ?: VisionToolSet::resolveImageAttachment,
-                    )
+
+                val ragPrecheck = if (conversation == null && ragEngine != null && hotWindowSlice != null) {
+                    runCatching {
+                        ragEngine.precheckForPrompt(
+                            userQuery = normalizedInput.text,
+                            currentSessionId = session.id,
+                            currentSessionHotStartTurn = hotWindowSlice.hotStartTurnIndex,
+                        )
+                    }.onFailure { if (it is CancellationException) throw it }.getOrNull()
                 } else {
                     null
                 }
-                if (directImageToolSet != null) {
-                    effectiveToolRegistry = mergeTools(
-                        base = effectiveToolRegistry,
-                        extra = ToolRegistry { tools(directImageToolSet) },
-                    )
-                } else if (visionToolSet != null) {
-                    effectiveToolRegistry = mergeTools(
-                        base = effectiveToolRegistry,
-                        extra = ToolRegistry { tools(visionToolSet) },
-                    )
+                val ragPromptAddition = ragPrecheck?.promptAddition.orEmpty()
+                val modelTurnInput = if (ragPromptAddition.isNotBlank()) {
+                    "$llmUserText\n\n$ragPromptAddition"
+                } else {
+                    llmUserText
                 }
 
-                val (llmUserText, directImageAttachments) = prepareUserPromptPayload(
-                    input = normalizedInput,
-                    useDirectImageInput = useDirectImageInput,
-                    session = session,
-                    turnFileAttachments = turnFileAttachments,
-                    turnImageAttachments = turnImageAttachments,
-                )
-
-                val currentPrivileges: Set<AndroidPrivilege> = session.checkCurrentPrivileges()
-                currentCoroutineContext()[TaskExecutionContext]?.recordEnvironment(JsonObject(mapOf(
-                    "privileges" to JsonArray(currentPrivileges.map { JsonPrimitive(it.name) }),
-                )))
                 val resolvedPersona = resolvePersonaText()
                 val resolvedMaxIterations = resolveMaxIterations()
-                val effectiveSystemPrompt = buildEffectiveSystemPrompt(
-                    baseSystemPrompt = systemPrompt + taskSkillGuidance(),
-                    personaText = resolvedPersona,
-                    crossChatMemoryEnabled = effectiveEnableMemory,
-                    availablePrivileges = currentPrivileges,
-                    hasDirectImageReadTool = directImageToolSet != null,
-                    maxIterations = resolvedMaxIterations,
-                )
+                val effectiveSystemPrompt = if (conversation != null) {
+                    ConversationPrompt.system(
+                        systemPrompt.takeUnless { it == DEFAULT_SYSTEM_PROMPT },
+                        resolvedPersona,
+                        effectiveEnableMemory,
+                    )
+                } else {
+                    val currentPrivileges: Set<AndroidPrivilege> = session.checkCurrentPrivileges()
+                    currentCoroutineContext()[TaskExecutionContext]?.recordEnvironment(JsonObject(mapOf(
+                        "privileges" to JsonArray(currentPrivileges.map { JsonPrimitive(it.name) }),
+                    )))
+                    buildEffectiveSystemPrompt(
+                        baseSystemPrompt = systemPrompt + taskSkillGuidance(
+                            intentQuery = normalizedInput.text,
+                            agentType = "CHAT",
+                            availablePrivileges = currentPrivileges.mapTo(HashSet()) { it.name },
+                        ),
+                        personaText = resolvedPersona,
+                        locationContext = AppRuntime.getCurrentLocationInfo(),
+                        crossChatMemoryEnabled = effectiveEnableMemory,
+                        chatRagEnabled = ragEngine != null,
+                        availablePrivileges = currentPrivileges,
+                        hasDirectImageReadTool = taskTools?.directImageToolSet != null,
+                        maxIterations = resolvedMaxIterations,
+                    )
+                }
+                val conversationRequest: (suspend (Prompt, String) -> String)? = conversation?.let { turn ->
+                    val lookup = if (ragEngine != null && hotWindowSlice?.hasArchivedHistory == true &&
+                        AgentStepConfig.estimateChatToolCalls(resolvedMaxIterations) > 0
+                    ) {
+                        ConversationHistory(ragEngine, session.id, hotWindowSlice.hotStartTurnIndex)
+                    } else null
+                    { prompt, text -> turn.generate(binding, prompt, text, directImageAttachments, lookup) }
+                }
 
                 val initialPrompt = session.buildPrompt(
                     systemPrompt = effectiveSystemPrompt,
                     temperature = temperature,
                     promptId = PROMPT_ID,
+                    historyOverride = hotWindowSlice?.visibleHistory,
                 )
                 val agentConfig = AIAgentConfig(
                     prompt = initialPrompt,
@@ -316,21 +336,23 @@ class ChatAgent(
                     maxAgentIterations = resolvedMaxIterations,
                 )
                 val strategy = createStrategy(
-                    allowToolCalls = effectiveToolRegistry.tools.isNotEmpty(),
+                    allowToolCalls = taskTools?.registry?.tools?.isNotEmpty() == true,
+                    conversation = conversationRequest,
                     enableMemory = effectiveEnableMemory,
                     autoSaveMemory = autoSaveMemory,
                     memorySubjects = memorySubjects,
                     loadMemoryScopes = loadMemoryScopes,
                     saveMemoryScopes = saveMemoryScopes,
                     directImageAttachments = directImageAttachments,
-                    directImageToolSet = directImageToolSet,
+                    directImageToolSet = taskTools?.directImageToolSet,
                 )
 
                 val agent = AIAgent(
-                    promptExecutor = binding.executor,
+                    promptExecutor = if (conversation == null) binding.executor else
+                        binding.executor.forConversationRequest { },
                     agentConfig = agentConfig,
                     strategy = strategy,
-                    toolRegistry = withTaskSkills(effectiveToolRegistry),
+                    toolRegistry = if (taskTools == null) ToolRegistry.EMPTY else withTaskSkills(taskTools.registry),
                     id = AGENT_NAME,
                 ) {
                     if (effectiveEnableMemory) {
@@ -350,18 +372,34 @@ class ChatAgent(
                 ) {
                     try {
                         withContext(ChatSessionContext(session)) {
-                            agent.run(llmUserText)
+                            agent.run(modelTurnInput)
                         }
                     } finally {
-                        runCatching { agent.close() }
+                        withContext(NonCancellable) {
+                            taskTools?.managers?.forEach { it.cancelTasks() }
+                            runCatching { agent.close() }
+                        }
                     }
                 }
 
-                session.recordExchange(
-                    userMessage = llmUserText,
-                    assistantReply = reply,
-                    userAttachments = directImageAttachments,
-                )
+                if (conversation == null) {
+                    session.recordExchange(
+                        userMessage = llmUserText,
+                        assistantReply = reply,
+                        userAttachments = directImageAttachments,
+                    )
+                } else {
+                    conversation.commit(binding, llmUserText, directImageAttachments, reply)
+                }
+
+                if (ragEngine != null) {
+                    if (ragEngine === ChatRagManager.engineOrNull) {
+                        ChatRagManager.enqueueIndexSession(session.toPersistedSnapshot())
+                    } else {
+                        runCatching { ragEngine.indexSession(session) }
+                            .onFailure { if (it is CancellationException) throw it }
+                    }
+                }
 
                 ChatAgentReply(
                     content = reply,
@@ -424,6 +462,107 @@ class ChatAgent(
         return MaidMemoryManager.loadAllFacts(
             subject = subject,
             scope = scope,
+        )
+    }
+
+    private class TaskTools(
+        val registry: ToolRegistry,
+        val directImageToolSet: DirectImageReadToolSet?,
+        val managers: List<AgentManager>,
+    )
+
+    /** Only the explicit task path can construct or advertise these existing tools. */
+    private suspend fun prepareTaskTools(
+        session: ChatSession,
+        useDirectImageInput: Boolean,
+        ragEngine: ChatRagEngine?,
+        hotWindowSlice: HotWindowSlice?,
+    ): TaskTools {
+        var effectiveToolRegistry = mergeTools(
+            base = toolRegistry,
+            extra = session.asToolRegistry(),
+        )
+        effectiveToolRegistry = mergeTools(
+            base = effectiveToolRegistry,
+            extra = ToolRegistry {
+                tools(ToolsetPermissionToolSet(session = session))
+            },
+        )
+        val plannerManager = plannerLifecycleManager?.let {
+            PlannerAgentManager(it, session)
+        }
+        if (plannerManager != null) {
+            effectiveToolRegistry = mergeTools(
+                base = effectiveToolRegistry,
+                extra = plannerManager.asToolRegistry(),
+            )
+        }
+        val researchManager = researchAgent?.let {
+            ResearchAgentManager(it)
+        }
+        if (researchManager != null) {
+            effectiveToolRegistry = mergeTools(
+                base = effectiveToolRegistry,
+                extra = researchManager.asToolRegistry(),
+            )
+        }
+        val imageGenManager = AppRuntime.createImageGenAgentManager(session)
+        if (imageGenManager != null) {
+            effectiveToolRegistry = mergeTools(effectiveToolRegistry, imageGenManager.asToolRegistry())
+        }
+        val browserManager = AppRuntime.createBrowserUseAgentManager()
+        if (browserManager != null) {
+            effectiveToolRegistry = mergeTools(effectiveToolRegistry, browserManager.asToolRegistry())
+        }
+        AppRuntime.createScheduledTaskToolSet()?.let { scheduledToolSet ->
+            effectiveToolRegistry = mergeTools(
+                base = effectiveToolRegistry,
+                extra = ToolRegistry { tools(scheduledToolSet) },
+            )
+        }
+        AppRuntime.createAlarmClockToolSet()?.let { alarmClockToolSet ->
+            effectiveToolRegistry = mergeTools(
+                base = effectiveToolRegistry,
+                extra = ToolRegistry { tools(alarmClockToolSet) },
+            )
+        }
+        val directImageToolSet = if (useDirectImageInput) {
+            DirectImageReadToolSet(
+                imageAttachmentResolver = imageAttachmentResolver ?: VisionToolSet::resolveImageAttachment,
+            )
+        } else {
+            null
+        }
+        if (directImageToolSet != null) {
+            effectiveToolRegistry = mergeTools(
+                base = effectiveToolRegistry,
+                extra = ToolRegistry { tools(directImageToolSet) },
+            )
+        } else if (visionToolSet != null) {
+            effectiveToolRegistry = mergeTools(
+                base = effectiveToolRegistry,
+                extra = ToolRegistry { tools(visionToolSet) },
+            )
+        }
+
+        if (ragEngine != null && hotWindowSlice != null) {
+            effectiveToolRegistry = mergeTools(
+                base = effectiveToolRegistry,
+                extra = ToolRegistry {
+                    tools(
+                        ChatRagToolSet(
+                            engine = ragEngine,
+                            currentSessionId = session.id,
+                            currentSessionHotStartTurn = hotWindowSlice.hotStartTurnIndex,
+                        ),
+                    )
+                },
+            )
+        }
+        return TaskTools(
+            registry = effectiveToolRegistry,
+            directImageToolSet = directImageToolSet,
+            managers = listOfNotNull(plannerManager, researchManager, imageGenManager, browserManager),
         )
     }
 
@@ -490,6 +629,10 @@ class ChatAgent(
             sessionAttachments = session.attachments,
         )
         return formattedText to resolvedAttachments
+    }
+
+    private fun resolveChatRagEngine(): ChatRagEngine? {
+        return chatRagEngineProvider?.invoke() ?: ChatRagManager.engineOrNull
     }
 
     private suspend fun resolveEnableMemory(): Boolean {
@@ -691,9 +834,11 @@ class ChatAgent(
             baseSystemPrompt: String,
             personaText: String,
             crossChatMemoryEnabled: Boolean = true,
+            chatRagEnabled: Boolean = false,
             availablePrivileges: Set<AndroidPrivilege> = emptySet(),
             hasDirectImageReadTool: Boolean = false,
             maxIterations: Int = DEFAULT_MAX_ITERATIONS,
+            locationContext: String = "",
         ): String {
             val trimmedBase = baseSystemPrompt.trim()
             val trimmedPersona = personaText.trim()
@@ -719,6 +864,12 @@ class ChatAgent(
             }
             sections += stepLimitSection
             sections += sourceSection
+            if (chatRagEnabled) {
+                sections += ChatRagToolSet.PROMPT_GUIDANCE
+            }
+            if (locationContext.isNotBlank()) {
+                sections += PromptResources.read("chat/location_context.md") + "\n" + locationContext.trim()
+            }
             if (hasDirectImageReadTool) {
                 sections += PromptResources.read("chat/direct_images.md")
             }
@@ -758,6 +909,7 @@ class ChatAgent(
             saveMemoryScopes: List<MemoryScopeType>,
             directImageAttachments: List<Attachment.Image> = emptyList(),
             directImageToolSet: DirectImageReadToolSet? = null,
+            conversation: (suspend (Prompt, String) -> String)? = null,
         ): AIAgentGraphStrategy<String, String> = strategy(AGENT_NAME) {
             val nodeLoadMemory by node<String, String>(name = "chat_load_memory") { input ->
                 val nodeContext = this
@@ -795,7 +947,24 @@ class ChatAgent(
                 }
                 input
             }
-            val nodeCallLLM by if (directImageAttachments.isEmpty()) {
+            val nodeCallLLM by if (conversation != null) {
+                check(!allowToolCalls)
+                node<String, Message.Response>(name = "chat_conversation_loop") { input ->
+                    val reply = conversation(llm.readSession { prompt }, input)
+                    currentCoroutineContext().ensureActive()
+                    val answer = Message.Assistant(reply, ResponseMetaInfo.Empty)
+                    // Retain the configured Koog memory hooks. Only the final answer reaches them.
+                    if (enableMemory && autoSaveMemory) {
+                        llm.writeSession {
+                            updatePrompt {
+                                user(content = input, attachments = directImageAttachments)
+                                messages(listOf(answer))
+                            }
+                        }
+                    }
+                    answer
+                }
+            } else if (directImageAttachments.isEmpty()) {
                 nodeLLMRequest(
                     name = "chat_llm_request",
                     allowToolCalls = allowToolCalls,
@@ -835,6 +1004,10 @@ class ChatAgent(
                             try {
                                 updatePrompt {
                                     user(MemoryPrompts.autoDetectFacts(memorySubjects))
+                                }
+                                if (conversation != null) {
+                                    val fitted = ChatContextBuilder.fit(prompt, model).prompt
+                                    rewritePrompt { fitted }
                                 }
                                 val response = requestLLMWithoutTools()
                                 parseFactsSafely(response.content)

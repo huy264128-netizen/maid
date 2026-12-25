@@ -11,7 +11,7 @@
 
 ## 图片生成
 
-聊天和 Planner 可调用独立的 `ImageGenProvider`。生图复用 API Key 管理中的凭据和自定义端点档案，默认图片服务商、端点和模型 ID 由模型选择页单独持久化；工具参数可覆盖默认选择。当前支持 OpenAI 和自定义兼容服务的 `/images/generations`、xAI 的同名接口、OpenRouter 的 `/images` 与 Gemini 原生的 `generateContent`。结果以 PNG、JPEG 或 WebP 会话附件交付。服务商返回的图片下载链接仅在后台读取，且不会附带 API Key。生图的等待与附件 ID 见 [Agent Manager 文档](agent_managers.md)。
+聊天的任务模式和 Planner 可调用独立的 `ImageGenProvider`。生图复用 API Key 管理中的凭据和自定义端点档案，默认图片服务商、端点和模型 ID 由模型选择页单独持久化；工具参数可覆盖默认选择。当前支持 OpenAI 和自定义兼容服务的 `/images/generations`、xAI 的同名接口、OpenRouter 的 `/images` 与 Gemini 原生的 `generateContent`。结果以 PNG、JPEG 或 WebP 会话附件交付。服务商返回的图片下载链接仅在后台读取，且不会附带 API Key。生图的等待与附件 ID 见 [Agent Manager 文档](agent_managers.md)。
 
 ## 1. 架构总览
 
@@ -133,6 +133,7 @@
   - 仅调用官方 `https://api.openai.com/v1/models` 与 `https://api.openai.com/v1/responses`；
   - 强制 `"store": false`、`"stream": true`，系统提示词使用顶层 `"instructions"`，不发送 `role: "system"`、`previous_response_id`、`temperature`、`top_p`、`max_output_tokens`；
   - 支持消费 `response.reasoning_summary_text.delta` / `done` 与 `reasoning` 完成项回调。
+  - 普通对话为每轮请求绑定公开摘要监听器，复用现有客户端、鉴权和角色强度。只有完整且一致的 `response.completed` 才能提交正文或释放工具批次。提前断流、仅有 `[DONE]`、缺失结束项和冲突的重复调用都会被拒绝。模型取消单独结束本轮。
 
 ---
 
@@ -157,7 +158,8 @@
 - 设置页使用四角色表单保存具名配置组。旧版角色配置作为默认组读取。聊天输入区只有一个配置组选单，`activateModelGroup` 在同一次 DataStore 事务中保存当前组并切换四个角色及活动组 ID。配置组保存服务商引用、模型、强度与能力快照，凭据仍由原服务商和端点管理。
 - `AppRuntime.resolveModelBinding` 使用实际命中角色的配置包装原始缓存执行器，`ReasoningPromptExecutor` 在同步、流式、多候选调用前更新请求参数。缓存保留原始执行器，避免角色之间污染。
 - OpenAI 兼容端点和 DeepSeek 使用 `reasoning_effort`，ChatGPT Responses 和 OpenRouter 使用 `reasoning.effort`，Anthropic 使用 `output_config.effort`，Gemini 使用 `generationConfig.thinkingConfig.thinkingLevel`。ChatGPT 执行器从额外属性中提取白名单内的强度。
-- 未设置强度时省略保存字段，运行时直接使用原始执行器。旧配置中的 `default` 仍按未设置读取。显式选择等级时会省略 temperature。
+- [普通对话适配](../app/src/main/java/top/aaa000111/maid/agent/loop/provider/README.md) 预先选择调用方式。ChatGPT 继续使用 Responses SSE。带工具的 Gemini 请求和显式设置强度的非 ChatGPT 角色使用完整响应，避免当前 Koog 流式封装遗漏声明或强度。不会在部分响应后改用另一种调用重发。
+- 未设置强度时省略保存字段，角色绑定保留原始执行器。旧配置中的 `default` 仍按未设置读取。显式选择等级时会省略 temperature。
 - Koog 的部分客户端把额外属性包装在 `additional_properties` 或 `additionalProperties` 中。`ReasoningContentPlugin` 在发送前调用 `normalizeReasoningRequest`，将有效的档位字段移到各 API 要求的位置，同时保留 `reasoning_content` 回填。
 - 选单在模型选定后提供对应协议的手动档位，实际可用值由服务商校验。
 - 协议依据：[OpenAI 推理指南](https://developers.openai.com/api/docs/guides/reasoning)、[OpenRouter 推理参数](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)。

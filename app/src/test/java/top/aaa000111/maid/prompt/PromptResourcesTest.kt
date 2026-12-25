@@ -17,6 +17,8 @@ class PromptResourcesTest {
             "vision/system.md",
             "search/relevance_filter.md",
             "skill/usage.md",
+            "skill/recommended_intro.md",
+            "skill/activated_intro.md",
             "planner/delegate_device.md",
             "planner/delegate_linux.md",
             "planner/cloud_api_allowed.md",
@@ -43,6 +45,7 @@ class PromptResourcesTest {
             "chat/memory_enabled.md",
             "chat/memory_disabled.md",
             "chat/context_sources.md",
+            "chat/location_context.md",
             "linux/offline_model.md",
             "vision/default_question.md",
             "chat/direct_images.md",
@@ -52,6 +55,9 @@ class PromptResourcesTest {
             "chat/user_files_header.md",
             "chat/attachment_pool.md",
             "chat/persona_intro.md",
+            "rag/usage.md",
+            "rag/hint_intro.md",
+            "rag/explicit_intro.md",
         )
         paths.forEach { path ->
             assertTrue("Bundled prompt must not be blank: $path", PromptResources.read(path).isNotBlank())

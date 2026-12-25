@@ -86,4 +86,35 @@ class ModelSafetyConfigTest {
         assertNull(unrestricted.evaluateToolCall("lockScreenNow", "{}"))
         assertNull(unrestricted.evaluateToolCall("executeProotLinuxTaskWithLlmApi", "{}"))
     }
+
+    @Test
+    fun strictAndBalancedModes_enforceMutatingToolAndRootShellEscalationGuards() {
+        val strict = ModelSafetyConfig.STRICT
+        val balanced = ModelSafetyConfig.BALANCED
+
+        // STRICT 模式拦截状态修改型文件与系统设置工具，同时保留只读查询工具
+        assertTrue(strict.isToolAllowed("readTextFile"))
+        assertTrue(strict.isToolAllowed("listDirectory"))
+        assertTrue(strict.isToolAllowed("getScreenBrightness"))
+        assertFalse(strict.isToolAllowed("writeTextFile"))
+        assertFalse(strict.isToolAllowed("createDirectory"))
+        assertFalse(strict.isToolAllowed("copyOrMoveFile"))
+        assertFalse(strict.isToolAllowed("deleteFileOrDirectory"))
+        assertFalse(strict.isToolAllowed("setScreenBrightness"))
+        assertFalse(strict.isToolAllowed("setScreenOffTimeout"))
+        assertNotNull(strict.evaluateToolCall("writeTextFile", """{"path":"/sdcard/a.txt","content":"x"}"""))
+
+        // BALANCED 模式未开启 allowRootOperations 时拦截 preferRoot=true 与 su 提权
+        assertNotNull(balanced.evaluateToolCall("executeShell", """{"command":"id","preferRoot":true}"""))
+        assertNotNull(balanced.evaluateToolCall("executeShell", """{"command":"su -c id"}"""))
+        assertNotNull(balanced.evaluateToolCall("executeShell", """{"command":"/system/bin/su -c whoami"}"""))
+
+        // 强化后的高危命令拦截覆盖绝对路径、busybox/toybox 包装与 cmd package
+        assertNotNull(balanced.evaluateToolCall("executeShell", """{"command":"/system/bin/rm -rf /data"}"""))
+        assertNotNull(balanced.evaluateToolCall("executeShell", """{"command":"busybox rm -rf /sdcard/*"}"""))
+        assertNotNull(balanced.evaluateToolCall("executeShell", """{"command":"toybox dd if=/dev/zero of=/dev/block/sda"}"""))
+        assertNotNull(balanced.evaluateToolCall("executeShell", """{"command":"cmd package uninstall com.example.app"}"""))
+        assertNotNull(balanced.evaluateToolCall("executeShell", """{"command":"cmd package clear com.example.app"}"""))
+    }
 }
+

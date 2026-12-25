@@ -7,6 +7,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withTimeout
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.serialization.json.Json
@@ -35,24 +36,28 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 面向本机 PRoot Linux 容器的端侧 [TinyModel] 轻量本地 HTTP 桥接服务：
  * - 仅绑定 `127.0.0.1` 随机空闲端口，零额外第三方服务端依赖；
- * - 本机客户端直接通过 HTTP 调用；
+ * - 严格校验 `Host` 头与跨源浏览器请求头（拦截 DNS Rebinding 及网页跨站探测），并限制最大并发连接数；
  * - 每次请求实时读取 [tinyModelProvider]（默认 [AppRuntime.tinyModel]），在设置中切换小模型后无需重启 PRoot 即生效；
  * - 暴露 OpenAI 兼容端点（`GET /v1/models`、`POST /v1/chat/completions` 含非流式与 SSE 流式）、
  *   精简生成端点（`POST /generate`）与健康检查端点（`GET /health`）。
  */
-class TinyModelLocalBridge(
+class TinyModelLocalBridge @JvmOverloads constructor(
     private val tinyModelProvider: () -> TinyModel? = { AppRuntime.tinyModel },
     private val requestTimeoutMillis: Long = DEFAULT_REQUEST_TIMEOUT_MS,
+    private val expectedBearerToken: String? = null,
+    maxConcurrentRequests: Int = DEFAULT_MAX_CONCURRENT_REQUESTS,
 ) : AutoCloseable {
 
     private val lifecycleLock = Any()
     private val closed = AtomicBoolean(false)
+    private val connectionSemaphore = Semaphore(maxConcurrentRequests.coerceAtLeast(1))
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -149,8 +154,35 @@ class TinyModelLocalBridge(
                 continue
             }
 
-            scope.launch {
-                handleClient(client)
+            if (!connectionSemaphore.tryAcquire()) {
+                runCatching {
+                    client.use { rejected ->
+                        rejected.soTimeout = SOCKET_READ_TIMEOUT_MS
+                        BufferedOutputStream(rejected.getOutputStream()).use { out ->
+                            writeOpenAiError(
+                                output = out,
+                                statusCode = 429,
+                                statusText = "Too Many Requests",
+                                message = "Too many concurrent requests to local TinyModel bridge.",
+                                type = "rate_limit_error",
+                            )
+                        }
+                    }
+                }
+                continue
+            }
+
+            try {
+                scope.launch {
+                    try {
+                        handleClient(client)
+                    } finally {
+                        connectionSemaphore.release()
+                    }
+                }
+            } catch (_: Throwable) {
+                connectionSemaphore.release()
+                runCatching { client.close() }
             }
         }
     }
@@ -304,7 +336,6 @@ class TinyModelLocalBridge(
                 )
             }
         } catch (_: TimeoutCancellationException) {
-            tinyModel.cancelCurrent()
             writeOpenAiError(
                 output = output,
                 statusCode = 504,
@@ -382,7 +413,6 @@ class TinyModelLocalBridge(
                     )
                 }
             } catch (_: TimeoutCancellationException) {
-                tinyModel.cancelCurrent()
                 writeOpenAiError(
                     output = output,
                     statusCode = 504,
@@ -471,7 +501,6 @@ class TinyModelLocalBridge(
             )
             writeSseEvent(output = output, data = "[DONE]")
         } catch (_: TimeoutCancellationException) {
-            tinyModel.cancelCurrent()
             runCatching {
                 writeSseEvent(
                     output = output,
@@ -487,7 +516,6 @@ class TinyModelLocalBridge(
                 writeSseEvent(output = output, data = "[DONE]")
             }
         } catch (e: IOException) {
-            tinyModel.cancelCurrent()
             throw e
         }
     }
@@ -547,6 +575,8 @@ class TinyModelLocalBridge(
                 headers[key] = value
             }
         }
+
+        validateRequestSecurityHeaders(headers)
 
         val transferEncoding = headers["transfer-encoding"].orEmpty().lowercase()
         val bodyBytes = when {
@@ -736,6 +766,42 @@ class TinyModelLocalBridge(
         )
     }.toString()
 
+    private fun validateRequestSecurityHeaders(headers: Map<String, String>) {
+        // 1. 严格校验 Host 头，阻止通过恶意域名触发的本地 DNS Rebinding 请求
+        val rawHost = headers["host"]?.trim().orEmpty()
+        if (rawHost.isNotEmpty() && !isAllowedLoopbackHostHeader(rawHost)) {
+            throw HttpRequestParseException(403, "Forbidden", "Disallowed Host header")
+        }
+
+        // 2. 拒绝来自浏览器的跨源请求（网页脚本附带 Origin 或跨站 Sec-Fetch-Site 头）
+        if (headers.containsKey("origin")) {
+            throw HttpRequestParseException(403, "Forbidden", "Browser Origin requests are not permitted")
+        }
+        val secFetchSite = headers["sec-fetch-site"]?.trim()?.lowercase()
+        if (secFetchSite != null && secFetchSite != "none") {
+            throw HttpRequestParseException(403, "Forbidden", "Cross-site browser requests are not permitted")
+        }
+
+        // 3. 若显式配置了 Bearer 令牌，要求常量时间比对通过
+        val requiredToken = expectedBearerToken?.takeIf { it.isNotEmpty() }
+        if (requiredToken != null) {
+            val authHeader = headers["authorization"].orEmpty().trim()
+            val bearerPrefix = "Bearer "
+            val suppliedToken = if (authHeader.startsWith(bearerPrefix, ignoreCase = true)) {
+                authHeader.substring(bearerPrefix.length).trim()
+            } else {
+                ""
+            }
+            val matched = suppliedToken.isNotEmpty() && MessageDigest.isEqual(
+                suppliedToken.toByteArray(StandardCharsets.UTF_8),
+                requiredToken.toByteArray(StandardCharsets.UTF_8),
+            )
+            if (!matched) {
+                throw HttpRequestParseException(401, "Unauthorized", "Missing or invalid Bearer token")
+            }
+        }
+    }
+
     internal data class ExtractedChatPrompt(
         val systemPrompt: String?,
         val prompt: String,
@@ -750,10 +816,24 @@ class TinyModelLocalBridge(
         const val DEFAULT_MAX_OUTPUT_TOKENS = 512
         const val MAX_OUTPUT_TOKENS = 2048
         const val DEFAULT_REQUEST_TIMEOUT_MS = 90_000L
+        const val DEFAULT_MAX_CONCURRENT_REQUESTS = 8
         private const val SOCKET_READ_TIMEOUT_MS = 15_000
         private const val MAX_HEADER_LINE_BYTES = 8 * 1024
         private const val MAX_TOTAL_HEADER_BYTES = 32 * 1024
         private const val MAX_BODY_BYTES = 512 * 1024
+
+        internal fun isAllowedLoopbackHostHeader(rawHost: String): Boolean {
+            val trimmed = rawHost.trim().lowercase()
+            if (trimmed.isEmpty()) return true
+            val hostOnly = if (trimmed.startsWith('[')) {
+                val endBracket = trimmed.indexOf(']')
+                if (endBracket <= 1) return false
+                trimmed.substring(1, endBracket)
+            } else {
+                trimmed.substringBefore(':')
+            }
+            return hostOnly == "127.0.0.1" || hostOnly == "localhost" || hostOnly == "::1"
+        }
 
         private val jsonParser = Json {
             ignoreUnknownKeys = true

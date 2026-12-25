@@ -772,4 +772,97 @@ class ProotLinuxAgentTest {
             manager.close()
         }
     }
+
+    @Test
+    fun llmApiEnvResolver_populatesDefaultMaidLlmApiKeyForNonDefaultCustomProfileAndDisconnectsTerminalOnFailedUnset() = runBlocking {
+        // 1. 默认 CUSTOM 未配密钥、但 COMPLEX_PLANNING 绑定非默认自定义 Profile 时，MAID_LLM_API_KEY 仍正确注入
+        val bundle = ProotLlmApiEnvResolver.resolve(
+            requestedFilters = emptyList(),
+            apiKeyLoader = { null },
+            modelConfigsLoader = {
+                mapOf(
+                    ModelRole.COMPLEX_PLANNING to RoleModelSelection(
+                        provider = LlmProvider.CUSTOM,
+                        customProviderId = "deepseek-proxy",
+                        modelId = "deepseek-r1",
+                    ),
+                )
+            },
+            customBaseUrlLoader = { "" },
+            customProfileApiKeyLoader = { id -> if (id == "deepseek-proxy") "sk-custom-profile-999" else null },
+            customProfileBaseUrlLoader = { id -> if (id == "deepseek-proxy") "https://proxy.example.com/v1" else null },
+        )
+
+        assertEquals("custom", bundle.envVars["MAID_LLM_PROVIDER"])
+        assertEquals("sk-custom-profile-999", bundle.envVars["MAID_LLM_API_KEY"])
+        assertEquals("deepseek-r1", bundle.envVars["MAID_LLM_MODEL"])
+        assertEquals("https://proxy.example.com/v1", bundle.envVars["MAID_LLM_BASE_URL"])
+
+        // 2. 若任务结束时专用终端执行 unset 失败，必须立即断开并销毁该终端以防密钥残留到后续普通任务
+        val session = ChatSession(id = "sess_unset_fail")
+        val createdTerminals = CopyOnWriteArrayList<FakeProotTerminalHandle>()
+        val genSeq = AtomicLong(0L)
+        val prootExecutor = ScriptedPromptExecutor(
+            mutableListOf(
+                { _, _ ->
+                    listOf(
+                        Message.Tool.Call(
+                            id = "c1",
+                            tool = "executeProotCommand",
+                            content = """{"command":"echo ok"}""",
+                            metaInfo = ResponseMetaInfo.Empty,
+                        ),
+                    )
+                },
+                { _, _ ->
+                    listOf(
+                        Message.Assistant(
+                            content = "已完成任务。",
+                            metaInfo = ResponseMetaInfo.Empty,
+                        ),
+                    )
+                },
+            ),
+        )
+        val manager = ProotLinuxAgentLifecycleManager(
+            agent = ProotLinuxAgent(
+                promptExecutor = prootExecutor,
+                model = testModel,
+                visionToolSet = null,
+            ),
+            rootfsDirProvider = { rootfsDir },
+            terminalFactory = { workDir ->
+                FakeProotTerminalHandle(
+                    generation = genSeq.incrementAndGet(),
+                    rootfsPath = rootfsDir.absolutePath,
+                    initialWorkingDir = workDir,
+                    onExecute = { cmd ->
+                        if (cmd.startsWith("unset ")) {
+                            ShellCommandResult(exitCode = 1, stdout = "", stderr = "simulated unset failure", durationMs = 5L)
+                        } else {
+                            ShellCommandResult(exitCode = 0, stdout = "ok\n", stderr = "", durationMs = 5L)
+                        }
+                    },
+                ).also { createdTerminals += it }
+            },
+            safetyConfigProvider = { ModelSafetyConfig.BALANCED.copy(allowLocalLlmApiKeyAccess = true) },
+            llmApiEnvResolver = { bundle },
+        )
+
+        try {
+            val result = manager.runTask(
+                task = "run task",
+                session = session,
+                includeLlmApiEnv = true,
+            )
+            assertTrue(result.success)
+            assertEquals(1, createdTerminals.size)
+            assertFalse(manager.isTerminalConnected)
+            assertEquals(1, createdTerminals[0].closeCount)
+        } finally {
+            manager.close()
+        }
+    }
 }
+
+

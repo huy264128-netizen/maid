@@ -511,4 +511,25 @@ class TermuxProotRuntimeTest {
         writeAscii(block, offset, length - 1, octal)
         block[offset + length - 1] = 0
     }
+
+    @Test
+    fun tarArchiveExtractor_rejectsOversizedExtendedHeaderPayloadBeforeAllocation() {
+        val targetDir = tempFolder.newFolder("tar_oversized_pax")
+        val oversizedHeader = buildTarHeaderBlock(
+            name = "PaxHeader/huge",
+            mode = 0b110_100_100,
+            size = 8L * 1024L * 1024L, // 8 MiB > 1 MiB extended header cap
+            typeFlag = 'x',
+        )
+        val tarBytes = ByteArrayOutputStream().apply {
+            write(oversizedHeader)
+            write(ByteArray(1024))
+        }.toByteArray()
+
+        val thrown = runCatching {
+            TarArchiveExtractor.extractTarOrTarGz(ByteArrayInputStream(tarBytes), targetDir)
+        }.exceptionOrNull()
+        assertTrue("Expected IllegalArgumentException, got $thrown", thrown is IllegalArgumentException)
+    }
 }
+

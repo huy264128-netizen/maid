@@ -69,6 +69,12 @@ class ScheduledTaskToolSet(
                     }
                     appendLine("permissionWarning: Missing currently granted toolsets: $missingSummary")
                 }
+                if (result.blockedSafetyNatives.isNotEmpty()) {
+                    appendLine(
+                        "safetyWarning: Blocked under current Model Safety Policy: " +
+                            result.blockedSafetyNatives.joinToString(", "),
+                    )
+                }
             }.trimEnd()
 
             is MaidLangCompileResult.Failure -> {

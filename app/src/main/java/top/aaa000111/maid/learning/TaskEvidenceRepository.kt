@@ -100,6 +100,7 @@ class TaskEvidenceRepository(private val root: Path) {
         putJsonArray("skills") { t.skills.forEach { e -> add(buildJsonObject {
             put("skillId", e.skillId); put("versionHash", e.versionHash)
             put("filePath", e.filePath); put("atMillis", e.atMillis)
+            put("activationMode", e.activationMode)
         }) } }
     }
 
@@ -128,6 +129,7 @@ class TaskEvidenceRepository(private val root: Path) {
             outputMessageIds = o["outputMessageIds"]?.jsonArray.orEmpty().map { it.jsonPrimitive.content },
             skills = objects("skills").map { SkillUseEvidence(
                 it.s("skillId")!!, it.s("versionHash")!!, it.s("filePath")!!, it.l("atMillis")!!,
+                it.s("activationMode") ?: "MANUAL",
             ) },
         )
     }

@@ -3,11 +3,16 @@ package top.aaa000111.maid.tinymodel
 import ai.koog.prompt.dsl.prompt
 import ai.koog.prompt.message.Message
 import ai.koog.prompt.streaming.StreamFrame
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -456,4 +461,94 @@ class TinyModelTest {
             tinyModel.closeAndAwait()
         }
     }
+
+    @Test
+    fun perConversationCancellation_waitingCallerTimeoutDoesNotCancelActiveConversation() = runBlocking {
+        val filesDir = tempFolder.newFolder("files_cancel_iso")
+        val cacheDir = tempFolder.newFolder("cache_cancel_iso")
+        val spec = testSpec(supportsGpu = false, isolateEnginePerConversation = false)
+        val localDir = File(filesDir, "tiny_models").apply { mkdirs() }
+        File(localDir, spec.fileName).writeBytes(ByteArray(16) { 0x66 })
+
+        val firstConvStarted = CompletableDeferred<Unit>()
+        val releaseFirstConv = CompletableDeferred<Unit>()
+        val secondConvStarted = CompletableDeferred<Unit>()
+        val neverCompleteSecond = CompletableDeferred<Unit>()
+        val cancelledConversations = CopyOnWriteArrayList<Int>()
+        val convSeq = AtomicInteger(0)
+
+        val backend = object : TinyModelRuntimeBackend {
+            override fun createAndInitializeEngine(params: TinyModelEngineInitParams): TinyModelEngineHandle {
+                return object : TinyModelEngineHandle {
+                    override val modelPath: String = params.modelPath
+                    override val activeBackend: TinyModelActiveBackend = params.backend
+                    override fun createConversation(params: TinyModelConversationParams): TinyModelConversationHandle {
+                        val id = convSeq.incrementAndGet()
+                        return object : TinyModelConversationHandle {
+                            override fun sendMessageAsync(
+                                text: String,
+                                maxOutputTokens: Int?,
+                            ): Flow<String> = flow {
+                                if (id == 1) {
+                                    firstConvStarted.complete(Unit)
+                                    releaseFirstConv.await()
+                                    emit("first-ok:$text")
+                                } else {
+                                    secondConvStarted.complete(Unit)
+                                    neverCompleteSecond.await()
+                                    emit("second-never")
+                                }
+                            }
+
+                            override fun cancelProcess() {
+                                cancelledConversations += id
+                            }
+
+                            override fun close() = Unit
+                        }
+                    }
+
+                    override fun close() = Unit
+                }
+            }
+        }
+
+        val tinyModel = TinyModel(
+            config = TinyModelConfig(spec = spec, backendPreference = TinyModelBackendPreference.CPU),
+            fileStore = TinyModelFileStore(filesDir, cacheDir, assetSource = null),
+            runtimeBackend = backend,
+        )
+
+        try {
+            val firstJob = launch {
+                val res = tinyModel.generate("req-1")
+                assertEquals("first-ok:req-1", res.text)
+            }
+            withTimeout(5_000) { firstConvStarted.await() }
+
+            // 第二个并发调用在排队等待推理锁期间超时取消，绝不应误调第一个正在运行会话的 cancelProcess()
+            val timedOut = withTimeoutOrNull(80L) {
+                tinyModel.generateStream("req-2").toList()
+            }
+            assertNull(timedOut)
+            assertTrue(cancelledConversations.isEmpty())
+
+            releaseFirstConv.complete(Unit)
+            withTimeout(5_000) { firstJob.join() }
+            assertTrue(cancelledConversations.isEmpty())
+
+            // 当真正持有活跃会话的调用方自身协程取消时，精准触发其自身 Conversation 的 cancelProcess()
+            val secondJob = launch {
+                tinyModel.generate("req-active-cancel")
+            }
+            withTimeout(5_000) { secondConvStarted.await() }
+            secondJob.cancelAndJoin()
+            assertTrue(cancelledConversations.contains(2))
+        } finally {
+            releaseFirstConv.complete(Unit)
+            neverCompleteSecond.complete(Unit)
+            tinyModel.closeAndAwait()
+        }
+    }
 }
+

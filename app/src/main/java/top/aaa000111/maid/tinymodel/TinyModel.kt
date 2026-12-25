@@ -4,9 +4,11 @@ import android.content.Context
 import ai.koog.prompt.executor.model.PromptExecutor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -193,7 +195,7 @@ class TinyModel internal constructor(
 
     /**
      * 以流式方式执行一次独立的内部文本生成任务。
-     * 下游取消收集时会自动触发 [cancelCurrent]，安全中断底层推理。
+     * 下游取消收集时仅中断该次调用自身所属的底层会话，不影响其他排队或正在执行的请求。
      */
     fun generateStream(
         prompt: String,
@@ -205,24 +207,19 @@ class TinyModel internal constructor(
         require(prompt.isNotBlank()) { "Prompt must not be blank" }
         check(!closed.get()) { "TinyModel is already closed" }
 
-        try {
-            withContext(dispatcher) {
-                mutex.withLock {
-                    check(!closed.get()) { "TinyModel is already closed" }
-                    val activeEngine = ensureCleanEngineLocked(modelPathOverride)
-                    runSingleConversationLocked(
-                        activeEngine = activeEngine,
-                        prompt = prompt,
-                        systemPrompt = systemPrompt,
-                        maxOutputTokens = maxOutputTokens,
-                        sampler = sampler,
-                        onChunk = { chunk -> send(chunk) },
-                    )
-                }
+        withContext(dispatcher) {
+            mutex.withLock {
+                check(!closed.get()) { "TinyModel is already closed" }
+                val activeEngine = ensureCleanEngineLocked(modelPathOverride)
+                runSingleConversationLocked(
+                    activeEngine = activeEngine,
+                    prompt = prompt,
+                    systemPrompt = systemPrompt,
+                    maxOutputTokens = maxOutputTokens,
+                    sampler = sampler,
+                    onChunk = { chunk -> send(chunk) },
+                )
             }
-        } catch (e: CancellationException) {
-            cancelCurrent()
-            throw e
         }
     }
 
@@ -416,6 +413,11 @@ class TinyModel internal constructor(
         )
 
         var failed = false
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { conversation.cancelProcess() }
+            }
+        }
         try {
             conversation.sendMessageAsync(
                 text = prompt,
@@ -433,6 +435,7 @@ class TinyModel internal constructor(
             _state.value = TinyModelState.Error(t.message ?: "TinyModel inference failed")
             throw t
         } finally {
+            cancelHandle?.dispose()
             isGenerating.set(false)
             activeConversation = null
             runCatching { conversation.close() }

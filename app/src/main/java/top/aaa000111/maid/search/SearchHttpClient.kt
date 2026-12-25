@@ -12,7 +12,11 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.charset
 import io.ktor.utils.io.readRemaining
 import kotlinx.io.readByteArray
+import java.net.InetAddress
+import java.net.Proxy
+import java.net.UnknownHostException
 import java.nio.charset.Charset
+import okhttp3.Dns
 
 /**
  * 轻量 HTTP GET 抓取结果。
@@ -131,6 +135,42 @@ class KtorSearchHttpClient(
                         followRedirects(true)
                         followSslRedirects(true)
                         retryOnConnectionFailure(true)
+                    }
+                }
+            }
+            return KtorSearchHttpClient(client = httpClient, ownsClient = true)
+        }
+
+        /**
+         * 创建专用于外部公网网页抓取的 [KtorSearchHttpClient]：
+         * - 禁用自动重定向（交由 [WebPageFetcher] 逐跳校验跳转目标）；
+         * - 禁用系统代理绕过并注入基于 [PublicUrlGuard] 的连接期 DNS 校验，防止 DNS Rebinding 与内网探测。
+         */
+        fun createPublicPageClient(): KtorSearchHttpClient {
+            val httpClient = HttpClient(OkHttp) {
+                followRedirects = false
+                expectSuccess = false
+                install(HttpTimeout) {
+                    requestTimeoutMillis = SearchHttpClient.DEFAULT_PAGE_TIMEOUT_MS
+                    connectTimeoutMillis = SearchHttpClient.DEFAULT_PAGE_TIMEOUT_MS
+                    socketTimeoutMillis = SearchHttpClient.DEFAULT_PAGE_TIMEOUT_MS
+                }
+                install(HttpCookies)
+                engine {
+                    config {
+                        followRedirects(false)
+                        followSslRedirects(false)
+                        retryOnConnectionFailure(true)
+                        proxy(Proxy.NO_PROXY)
+                        dns(object : Dns {
+                            override fun lookup(hostname: String): List<InetAddress> {
+                                val resolved = Dns.SYSTEM.lookup(hostname)
+                                if (resolved.isEmpty() || resolved.any(PublicUrlGuard::isDisallowedAddress)) {
+                                    throw UnknownHostException("Blocked non-public target address for host: $hostname")
+                                }
+                                return resolved
+                            }
+                        })
                     }
                 }
             }

@@ -1,6 +1,28 @@
 ---
 name: android-app-download
 description: 下载 Android App、查找官方 APK 或交付安装包时使用。涵盖 Web 搜索、来源查证、版本和 ABI 选择、下载验证与会话附件交付。
+triggers:
+  - 下载应用
+  - 下载软件
+  - 下载 安装包
+  - 下载 APK
+  - 下载 App
+  - 查找 APK
+  - 找 安装包
+  - 找 官方 APK
+  - 获取 APK
+  - 安装包下载
+  - download apk
+  - download android app
+  - official apk
+negative_triggers:
+  - 写一个 Android App
+  - 编译 APK
+  - 打包 APK
+  - 开发安卓应用
+  - 反编译 APK
+tags: [android, apk, download, installer]
+agents: [CHAT, PLANNER, RESEARCH, BROWSER, LINUX]
 ---
 
 # 下载 Android App

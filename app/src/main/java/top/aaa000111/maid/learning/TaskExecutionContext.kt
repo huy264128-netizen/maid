@@ -37,10 +37,28 @@ class TaskExecutionContext internal constructor(
         recorder.repository.update(taskId) { it.copy(outputMessageIds = (it.outputMessageIds + messageId).distinct()) }
     }
 
-    suspend fun recordSkill(skill: SkillDescriptor, filePath: String) {
+    private val recommendedSkillIds = ConcurrentHashMap.newKeySet<String>()
+
+    fun markRecommendedSkill(skillId: String) {
+        recommendedSkillIds.add(skillId)
+    }
+
+    fun isRecommendedSkill(skillId: String): Boolean = skillId in recommendedSkillIds
+
+    suspend fun recordSkill(
+        skill: SkillDescriptor,
+        filePath: String,
+        activationMode: String = "MANUAL",
+    ) {
         recorder.repository.update(taskId) { task ->
             if (task.skills.any { it.skillId == skill.id && it.versionHash == skill.versionHash && it.filePath == filePath }) task
-            else task.copy(skills = task.skills + SkillUseEvidence(skill.id, skill.versionHash, filePath, System.currentTimeMillis()))
+            else task.copy(skills = task.skills + SkillUseEvidence(
+                skillId = skill.id,
+                versionHash = skill.versionHash,
+                filePath = filePath,
+                atMillis = System.currentTimeMillis(),
+                activationMode = activationMode,
+            ))
         }
     }
 

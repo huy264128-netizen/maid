@@ -937,8 +937,11 @@ class ProotLinuxAgentLifecycleManager(
             if (handle != null && handle.isAlive && varNames.isNotEmpty()) {
                 val unsetCmd = ProotLlmApiEnvResolver.buildShellUnsetCommand(varNames)
                 if (unsetCmd.isNotEmpty()) {
-                    runCatching {
+                    val result = runCatching {
                         handle.execute(command = unsetCmd, timeoutMillis = ENV_SYNC_TIMEOUT_MS)
+                    }.getOrNull()
+                    if (result == null || !result.isSuccess) {
+                        disconnectDedicatedTerminalLocked()
                     }
                 }
             }

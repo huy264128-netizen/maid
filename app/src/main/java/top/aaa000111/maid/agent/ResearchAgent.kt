@@ -24,6 +24,8 @@ import ai.koog.prompt.executor.model.PromptExecutor
 import ai.koog.prompt.llm.LLModel
 import ai.koog.prompt.message.Attachment
 import ai.koog.prompt.params.LLMParams
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import top.aaa000111.maid.chat.nodeExecuteToolWithStatus
 import top.aaa000111.maid.provider.LlmProvider
 import top.aaa000111.maid.provider.ModelRole
@@ -56,7 +58,7 @@ data class ResearchExecutionResult(
 
 /**
  * [ResearchAgent] 内部使用的分类联网检索与网页阅读工具集（8 个语义清晰的工具）：
- * 1. `searchWeb`：通用网页搜索（SearXNG / DuckDuckGo / Brave / Bing / CN Bing / Qwant Lite / Mojeek）；
+ * 1. `searchWeb`：通用网页搜索（SearXNG JSON）；
  * 2. `searchAcademic`：学术论文搜索（arXiv 官方 XML API）；
  * 3. `searchCodeAndIssues`：开源仓库与 Issue 搜索（GitHub Search API）；
  * 4. `searchTechCommunity`：开发者社区讨论搜索（Hacker News Algolia API）；
@@ -87,15 +89,15 @@ class ResearchInternalToolSet(
 
     @Tool
     @LLMDescription(
-        "执行通用网页搜索（分类：GENERAL_WEB，涵盖 SearXNG / DuckDuckGo / Brave / Bing / CN Bing / Qwant Lite / Mojeek，" +
-            "自动绕过被墙或限流引擎，经 Ksoup 清洗后默认由端侧 TinyModel 批量采纳相关条目）。",
+        "执行通用网页搜索（分类：GENERAL_WEB，使用本机 SearXNG JSON 接口，" +
+            "解析结构化结果后默认由端侧 TinyModel 批量采纳相关条目）。",
     )
     suspend fun searchWeb(
         @LLMDescription("搜索关键词，建议简洁精准")
         query: String,
         @LLMDescription("返回最大结果条数（1~20），默认 8")
         maxResults: Int = SearchQuery.DEFAULT_MAX_RESULTS,
-        @LLMDescription("可选：优先指定的通用引擎 ID（searxng / duckduckgo / brave / bing / cn_bing / qwant_lite / mojeek），留空自动路由")
+        @LLMDescription("可选：通用引擎 ID，目前仅 searxng，留空自动使用")
         engineId: String = "",
         @LLMDescription("是否并行联合多个可用通用引擎并按 URL 去重，默认 false")
         multiEngine: Boolean = false,
@@ -230,7 +232,7 @@ class ResearchInternalToolSet(
     }
 
     @Tool
-    @LLMDescription("在百科参考源（Wikipedia）查证基础概念、术语定义与背景知识，支持中/英文自动路由。")
+    @LLMDescription("通过 SearXNG 限定 Wikipedia 站点查证概念、术语与背景知识，支持中/英文。")
     suspend fun searchEncyclopedia(
         @LLMDescription("要查证的百科词条或概念关键词")
         query: String,
@@ -245,15 +247,21 @@ class ResearchInternalToolSet(
         if (normalizedQuery.isEmpty()) return "错误：百科检索关键词不能为空。"
         val safeMax = maxResults.coerceIn(1, SearchQuery.MAX_ALLOWED_RESULTS)
         val langParam = language.trim().takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+        val host = when {
+            langParam?.startsWith("zh", ignoreCase = true) == true -> "zh.wikipedia.org"
+            langParam?.startsWith("en", ignoreCase = true) == true -> "en.wikipedia.org"
+            normalizedQuery.any { it in '\u4E00'..'\u9FFF' || it in '\u3400'..'\u4DBF' } -> "zh.wikipedia.org"
+            else -> "en.wikipedia.org"
+        }
         searchCounter.incrementAndGet()
         return runCatching {
             val response = router.search(
                 query = SearchQuery(
-                    query = normalizedQuery,
+                    query = "$normalizedQuery site:$host",
                     maxResults = safeMax,
                     language = langParam,
                 ),
-                category = SearchEngineCategory.ENCYCLOPEDIA,
+                category = SearchEngineCategory.GENERAL_WEB,
                 useTinyModelFilter = useTinyModelFilter,
             )
             recordSources(response)
@@ -499,8 +507,9 @@ class ResearchAgent(
             null
         }
 
+        val searchManager = top.aaa000111.maid.search.SearchEngineManager(internalTools)
         var effectiveToolRegistry = ToolRegistry {
-            tools(top.aaa000111.maid.search.SearchEngineManager(internalTools))
+            tools(searchManager)
         }
         if (directImageToolSet != null) {
             effectiveToolRegistry += ToolRegistry { tools(directImageToolSet) }
@@ -524,7 +533,12 @@ class ResearchAgent(
             .coerceAtLeast(4)
 
         val effectiveSystemPrompt = buildEffectiveSystemPrompt(
-            baseSystemPrompt = systemPrompt + taskSkillGuidance(),
+            baseSystemPrompt = systemPrompt + taskSkillGuidance(
+                intentQuery = listOf(normalizedTopic, context.trim())
+                    .filter { it.isNotEmpty() }
+                    .joinToString("\n"),
+                agentType = "RESEARCH",
+            ),
             hasDirectImageReadTool = directImageToolSet != null,
             maxIterations = resolvedMaxIterations,
         )
@@ -553,7 +567,10 @@ class ResearchAgent(
         val conclusion = try {
             agent.run(formattedPrompt).trim()
         } finally {
-            runCatching { agent.close() }
+            withContext(NonCancellable) {
+                searchManager.cancelTasks()
+                runCatching { agent.close() }
+            }
         }
 
         return ResearchExecutionResult(

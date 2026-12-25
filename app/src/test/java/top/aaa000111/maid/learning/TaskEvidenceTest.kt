@@ -126,4 +126,29 @@ class TaskEvidenceTest {
         assertEquals(12, calls.map { it.callId }.distinct().size)
         assertTrue(calls.all { it.status == ToolExecutionStatus.RETURNED })
     }
+
+    @Test fun skillUseEvidencePersistsActivationModeAndDefaultsLegacyJsonToManual() = runBlocking {
+        val repository = repository()
+        val evidence = TaskEvidence(
+            taskId = "legacy-skill-evidence",
+            sessionId = "s1",
+            skills = listOf(
+                SkillUseEvidence("s-auto", "a".repeat(64), "SKILL.md", 10L, activationMode = "AUTO_EXPLICIT"),
+                SkillUseEvidence("s-rec", "b".repeat(64), "SKILL.md", 20L, activationMode = "RECOMMENDED"),
+            ),
+        )
+        repository.create(evidence)
+        val reloaded = repository().get("legacy-skill-evidence")!!
+        assertEquals(listOf("AUTO_EXPLICIT", "RECOMMENDED"), reloaded.skills.map { it.activationMode })
+
+        // 模拟旧版 TaskEvidence JSON（无 activationMode 字段）
+        val path = temporary.root.toPath().resolve("tasks/legacy-skill-evidence.json")
+        val legacyJson = Files.readString(path)
+            .replace(""","activationMode":"AUTO_EXPLICIT"""", "")
+            .replace(""","activationMode":"RECOMMENDED"""", "")
+        Files.writeString(path, legacyJson)
+
+        val legacyReloaded = repository().get("legacy-skill-evidence")!!
+        assertEquals(listOf("MANUAL", "MANUAL"), legacyReloaded.skills.map { it.activationMode })
+    }
 }

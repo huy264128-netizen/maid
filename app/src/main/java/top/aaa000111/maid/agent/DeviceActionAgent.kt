@@ -28,6 +28,9 @@ import ai.koog.prompt.message.Attachment
 import ai.koog.prompt.message.Message
 import ai.koog.prompt.params.LLMParams
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import top.aaa000111.maid.androidtool.AndroidToolsetDispatcher
 import top.aaa000111.maid.androidtool.DefaultAndroidToolSets
 import top.aaa000111.maid.androidtool.ToolsetPermissionCatalog
@@ -161,7 +164,16 @@ class DeviceActionAgent(
 
         val safetyConfig = resolveSafetyConfig()
         val dispatcher = resolveDispatcher()
-        val dispatchedRegistry = dispatcher?.dispatchAsync() ?: ToolRegistry.EMPTY
+        val currentPrivileges = if (dispatcher != null) {
+            withContext(Dispatchers.IO) { dispatcher.availablePrivileges() }
+        } else {
+            null
+        }
+        val dispatchedRegistry = if (dispatcher != null && currentPrivileges != null) {
+            dispatcher.dispatch(currentPrivileges)
+        } else {
+            ToolRegistry.EMPTY
+        }
         val deviceBaseRegistry = mergeTools(
             base = dispatchedRegistry,
             extra = extraToolRegistry,
@@ -221,7 +233,13 @@ class DeviceActionAgent(
 
         val resolvedMaxIterations = resolveMaxIterations()
         val effectiveSystemPrompt = buildEffectiveSystemPrompt(
-            baseSystemPrompt = systemPrompt + taskSkillGuidance(),
+            baseSystemPrompt = systemPrompt + taskSkillGuidance(
+                intentQuery = listOf(normalizedTask, context.trim())
+                    .filter { it.isNotEmpty() }
+                    .joinToString("\n"),
+                agentType = "DEVICE",
+                availablePrivileges = currentPrivileges?.mapTo(HashSet()) { it.name },
+            ),
             safetyConfig = safetyConfig,
             hasVisionTool = !useDirectImageInput && visionToolSet != null,
             hasDirectImageReadTool = directImageToolSet != null,
@@ -281,7 +299,9 @@ class DeviceActionAgent(
         val reply = try {
             agent.run(formattedTaskPrompt)
         } finally {
-            runCatching { agent.close() }
+            withContext(NonCancellable) {
+                runCatching { agent.close() }
+            }
         }
 
         return DeviceActionResult(

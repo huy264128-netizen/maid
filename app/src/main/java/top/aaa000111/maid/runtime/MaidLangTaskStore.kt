@@ -16,11 +16,14 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import kotlinx.coroutines.runBlocking
 import lexer
 import parser
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.androidtool.PrivilegeManager
 import top.aaa000111.maid.androidtool.ToolsetPermissionCatalog
+import top.aaa000111.maid.settings.ModelSafetyConfig
+import top.aaa000111.maid.settings.ModelSafetyRepository
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -47,6 +50,7 @@ sealed interface MaidLangCompileResult {
     data class Success(
         val meta: MaidLangCompiledTaskMeta,
         val missingToolsets: List<MaidLangMissingToolset>,
+        val blockedSafetyNatives: List<String> = emptyList(),
     ) : MaidLangCompileResult
 
     data class Failure(
@@ -78,10 +82,11 @@ sealed interface MaidLangExecutionResult {
  * 每个任务在 [rootDir] 下以 `<taskId>.mlbc`（字节码）与 `<taskId>.json`（元数据）原子落盘，
  * 支持按 `taskId` 列出、校验权限、加载并交由 MaidLang [VM] 执行。
  */
-class MaidLangTaskStore(
+class MaidLangTaskStore @JvmOverloads constructor(
     private val rootDir: File,
     private val privilegesProvider: () -> Set<AndroidPrivilege> = ::defaultEffectivePrivileges,
     private val clock: Clock = Clock.systemUTC(),
+    private val safetyConfigProvider: () -> ModelSafetyConfig = ::defaultSafetyConfig,
 ) {
     private val ioLock = Any()
 
@@ -172,6 +177,9 @@ class MaidLangTaskStore(
             requiredToolsets = checkResult.requiredToolsets.toList(),
         )
 
+        val safetyConfig = runCatching { safetyConfigProvider() }.getOrDefault(ModelSafetyConfig.DEFAULT)
+        val blockedBySafety = checkResult.referencedNatives.filterNot { safetyConfig.isToolAllowed(it) }
+
         return try {
             synchronized(ioLock) {
                 ensureRootDir()
@@ -181,6 +189,7 @@ class MaidLangTaskStore(
             MaidLangCompileResult.Success(
                 meta = meta,
                 missingToolsets = checkResult.missingToolsets,
+                blockedSafetyNatives = blockedBySafety,
             )
         } catch (e: Throwable) {
             runCatching { deleteTask(taskId) }
@@ -272,6 +281,16 @@ class MaidLangTaskStore(
             }
             val loadedMeta = getTask(normalizedId)
             bytes to loadedMeta
+        }
+
+        val safetyConfig = runCatching { safetyConfigProvider() }.getOrDefault(ModelSafetyConfig.DEFAULT)
+        val blockedNatives = meta?.referencedNatives.orEmpty().filterNot { safetyConfig.isToolAllowed(it) }
+        if (blockedNatives.isNotEmpty()) {
+            return MaidLangExecutionResult.Failure(
+                taskId = normalizedId,
+                errorMessage = "Blocked by Model Safety Policy (${safetyConfig.safetyLevel.name}): " +
+                    "task '$normalizedId' calls disabled tools: ${blockedNatives.joinToString(", ")}.",
+            )
         }
 
         val availablePrivileges = runCatching { privilegesProvider() }.getOrDefault(emptySet())
@@ -472,6 +491,10 @@ class MaidLangTaskStore(
         fun defaultEffectivePrivileges(): Set<AndroidPrivilege> {
             return MaidLangNativeRegistry.currentAvailablePrivileges() +
                 PrivilegeManager.overview.value.availablePrivileges
+        }
+
+        fun defaultSafetyConfig(): ModelSafetyConfig {
+            return runBlocking { ModelSafetyRepository.getSafetyConfigOrDefault() }
         }
 
         fun formatMaidValue(value: MaidValue): String = when (value) {

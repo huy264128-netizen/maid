@@ -103,12 +103,24 @@ private fun promoteReasoningFields(
     }
 }
 
+/** A cached binding retains its selected role. Only the new request owns this summary listener. */
+internal fun PromptExecutor.forConversationRequest(summary: (String) -> Unit): PromptExecutor = when (this) {
+    is ReasoningPromptExecutor -> forConversation(summary)
+    is ChatGptResponsesPromptExecutor -> forConversation(summary)
+    else -> this
+}
+
 /** 按角色绑定包装共享执行器，不将某个角色的强度写入缓存或其他角色。 */
 internal class ReasoningPromptExecutor(
     private val delegate: PromptExecutor,
     private val provider: LlmProvider,
-    private val effort: ModelReasoningEffort,
+    internal val effort: ModelReasoningEffort,
 ) : PromptExecutor by delegate {
+    internal fun forConversation(summary: (String) -> Unit): PromptExecutor {
+        val scoped = delegate.forConversationRequest(summary)
+        return if (scoped === delegate) this else ReasoningPromptExecutor(scoped, provider, effort)
+    }
+
     private fun configure(prompt: Prompt): Prompt {
         if (effort == ModelReasoningEffort.DEFAULT) return prompt
         val additional = prompt.params.additionalProperties.orEmpty().toMutableMap()

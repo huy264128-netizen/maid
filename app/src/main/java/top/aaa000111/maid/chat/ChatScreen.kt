@@ -20,6 +20,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -38,6 +41,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -49,19 +53,40 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.MutableStateFlow
 import top.aaa000111.maid.R
+import top.aaa000111.maid.agent.loop.core.AgentRound
+import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiPhase
+import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiSnapshot
+import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiSource
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.provider.LlmProvider
+import top.aaa000111.maid.settings.ModelOutputDisplayMode
 import top.aaa000111.maid.settings.PersonaConfig
 import top.aaa000111.maid.ui.theme.MaidTheme
+
+@Composable
+private fun ChatUiState.collectLoopStatus(source: AgentLoopUiSource?): AgentLoopUiSnapshot {
+    val sessionId = currentSession?.id ?: return AgentLoopUiSnapshot(currentSessionId)
+    val observed = key(source, sessionId) {
+        val snapshots = remember { source?.snapshots(sessionId) }
+        snapshots?.collectAsStateWithLifecycle()?.value
+    }
+    return agentLoopStatus(observed)
+}
 
 @Composable
 fun ChatScreen(
     viewModel: ChatViewModel,
     onOpenSettings: () -> Unit,
     onOpenTerminal: () -> Unit = {},
+    agentLoopSource: AgentLoopUiSource? = viewModel.agentLoopSource,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val status = uiState.collectLoopStatus(agentLoopSource)
+    val request = key(viewModel, uiState.currentSessionId) {
+        remember { viewModel.historyRequest(uiState.currentSessionId) }?.collectAsStateWithLifecycle()?.value
+    }
     val persona by viewModel.personaConfig.collectAsStateWithLifecycle(initialValue = PersonaConfig())
     val presets by viewModel.personaPresets.collectAsStateWithLifecycle()
     val switchingPersona by viewModel.isSwitchingPersona.collectAsStateWithLifecycle()
@@ -69,6 +94,7 @@ fun ChatScreen(
 
     ChatScreenContent(
         uiState = uiState,
+        loopStatus = status,
         onVoiceText = viewModel::appendVoiceText,
         onOpenSettings = onOpenSettings,
         onOpenTerminal = onOpenTerminal,
@@ -81,7 +107,21 @@ fun ChatScreen(
         onAddImageUris = viewModel::addImageUris,
         onRemoveImageUri = viewModel::removeImageUri,
         onSendMessage = viewModel::sendMessage,
-        onStopGenerating = viewModel::stopGenerating,
+        onSendTask = viewModel::sendTaskMessage,
+        historyConfirmation = { stop ->
+            if (request != null && request.id.sessionId == status.sessionId && request.id.round == status.round) {
+                key(request.id) {
+                    HistoryConfirmationDialog(
+                        query = request.query,
+                        onDecision = { viewModel.decideHistoryRequest(request, it) },
+                        onStop = stop,
+                    )
+                }
+            }
+        },
+        onStopGenerating = {
+            status.confirmStop(viewModel.uiState.value, agentLoopSource, viewModel::stopGenerating)
+        },
         onConfirmPermissionRequest = viewModel::confirmPermissionRequest,
         onRequestPrivilege = viewModel::requestPrivilegeFromCard,
         onOpenFile = viewModel::openFile,
@@ -91,10 +131,39 @@ fun ChatScreen(
             ChatPersonaPicker(
                 presets = presets,
                 persona = persona,
-                enabled = !uiState.isGenerating && !switchingPersona,
+                enabled = !status.isRunning && !switchingPersona,
                 onOpen = viewModel::refreshPersonaPresets,
                 onSelect = viewModel::selectPersonaPreset,
             )
+        },
+    )
+}
+
+@Composable
+private fun HistoryConfirmationDialog(query: String, onDecision: (Boolean) -> Unit, onStop: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = { onDecision(false) },
+        title = { Text(stringResource(R.string.chat_loop_history_title)) },
+        text = {
+            Text(
+                text = stringResource(R.string.chat_loop_history_detail, query),
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onDecision(true) }) {
+                Text(stringResource(R.string.chat_loop_history_allow))
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onStop) {
+                    Text(stringResource(R.string.chat_loop_stop), color = MaterialTheme.colorScheme.error)
+                }
+                TextButton(onClick = { onDecision(false) }) {
+                    Text(stringResource(R.string.chat_loop_history_deny))
+                }
+            }
         },
     )
 }
@@ -126,48 +195,63 @@ fun ChatScreenContent(
     isSwitchingPersona: Boolean = false,
     personaControl: @Composable () -> Unit = {},
     onVoiceText: ((String, String) -> Unit)? = null,
+    loopStatus: AgentLoopUiSnapshot? = null,
+    onSendTask: ((String) -> Unit)? = null,
+    historyConfirmation: @Composable (stop: () -> Unit) -> Unit = {},
     onOpenFile: (attachmentId: String?, fileName: String, uri: String, fallbackUri: String) -> Unit = { _, _, _, _ -> },
 ) {
+    val status = uiState.agentLoopStatus(loopStatus)
+    val canSelectTask = onSendTask != null && !status.isRunning && !uiState.isPlanning && uiState.pendingQuestion == null
+    var taskSelected by remember(uiState.currentSessionId, canSelectTask) { mutableStateOf(false) }
+    val hideTools = uiState.modelOutputDisplayMode == ModelOutputDisplayMode.HIDE
+    val visibleMessages = remember(uiState.currentMessages, uiState.modelOutputDisplayMode) { uiState.visibleMessages }
+    var confirmingStop by remember(status.sessionId, status.round?.runId, status.legacyTurnId, status.canStop) {
+        mutableStateOf(false)
+    }
     var showSessionSheet by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
-    val voiceInput = key(uiState.currentSessionId) {
+    val voiceInput = if (onVoiceText == null) null else key(uiState.currentSessionId) {
         rememberChatVoiceInput(
-            enabled = !uiState.isGenerating && !isSwitchingPersona &&
+            enabled = !status.isRunning && !isSwitchingPersona &&
                 !uiState.modelGroupControls.isSwitching && uiState.inputText.isBlank() &&
                 uiState.pendingFileUris.isEmpty() && uiState.pendingImageUris.isEmpty(),
-            onText = { onVoiceText?.invoke(uiState.currentSessionId, it) },
+            onText = { onVoiceText(uiState.currentSessionId, it) },
         )
     }
 
-    val imagePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(),
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            uris.forEach { uri ->
-                runCatching {
-                    context.contentResolver.takePersistableUriPermission(
-                        uri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                    )
+    val imagePickerLauncher = key(uiState.currentSessionId) {
+        rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.PickMultipleVisualMedia(),
+        ) { uris ->
+            if (uris.isNotEmpty()) {
+                uris.forEach { uri ->
+                    runCatching {
+                        context.contentResolver.takePersistableUriPermission(
+                            uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                        )
+                    }
                 }
+                onAddImageUris(uris.map { it.toString() })
             }
-            onAddImageUris(uris.map { it.toString() })
         }
     }
 
-    val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments(),
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            uris.forEach { uri ->
-                runCatching {
-                    context.contentResolver.takePersistableUriPermission(
-                        uri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                    )
+    val filePickerLauncher = key(uiState.currentSessionId) {
+        rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.OpenMultipleDocuments(),
+        ) { uris ->
+            if (uris.isNotEmpty()) {
+                uris.forEach { uri ->
+                    runCatching {
+                        context.contentResolver.takePersistableUriPermission(
+                            uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                        )
+                    }
                 }
+                onAddFileUris(uris.map { it.toString() })
             }
-            onAddFileUris(uris.map { it.toString() })
         }
     }
 
@@ -186,56 +270,83 @@ fun ChatScreenContent(
                 onSettingsClick = onOpenSettings,
             )
 
-            // 2. 中间可上下滚动的聊天内容区域
-            ChatMessageList(
-                items = uiState.visibleMessages,
-                isGenerating = uiState.isGenerating,
-                isModelConfigured = uiState.isModelConfigured,
-                sessionState = uiState.currentSessionState,
-                activeToolName = uiState.activeToolName,
-                sessionAttachments = uiState.currentSession?.attachments.orEmpty(),
-                onConfirmPermissionRequest = onConfirmPermissionRequest,
-                onRequestPrivilege = onRequestPrivilege,
-                onOpenFile = onOpenFile,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-            )
+            key(uiState.currentSessionId) {
+                // 2. 中间可上下滚动的聊天内容区域
+                ChatMessageList(
+                    items = visibleMessages,
+                    isGenerating = status.isRunning,
+                    isModelConfigured = uiState.isModelConfigured,
+                    sessionState = uiState.currentSessionState,
+                    activeToolName = uiState.activeToolName.takeUnless { hideTools },
+                    loopStatus = if (hideTools) status.copy(pendingTools = 0, summary = "") else status,
+                    sessionAttachments = uiState.currentSession?.attachments.orEmpty(),
+                    onConfirmPermissionRequest = onConfirmPermissionRequest,
+                    onRequestPrivilege = onRequestPrivilege,
+                    onOpenFile = onOpenFile,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                )
 
-            // 3. 底部独立拆出的用户输入组件
-            ChatInputBar(
-                inputText = uiState.inputText,
-                hasPendingQuestion = uiState.pendingQuestion != null,
-                isPlanning = uiState.isPlanning,
-                pendingFileUris = uiState.pendingFileUris,
-                pendingImageUris = uiState.pendingImageUris,
-                isGenerating = uiState.isGenerating,
-                onInputChanged = onInputChanged,
-                onPickImagesClick = {
-                    imagePickerLauncher.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                    )
-                },
-                onPickFilesClick = {
-                    filePickerLauncher.launch(arrayOf("*/*"))
-                },
-                onRemoveFileUri = onRemoveFileUri,
-                onRemoveImageUri = onRemoveImageUri,
-                onSendClick = onSendMessage,
-                onStopClick = onStopGenerating,
-                voiceInput = voiceInput.takeIf { onVoiceText != null },
-                isModelUpdating = uiState.modelGroupControls.isSwitching || isSwitchingPersona,
-                personaControl = personaControl,
-                modelControls = {
-                    ChatModelControls(
-                        state = uiState.modelGroupControls,
-                        enabled = !uiState.isGenerating,
-                        onSelectGroup = onSelectModelGroup,
-                        onOpenSettings = onOpenSettings,
-                    )
-                },
-            )
+                // 3. 底部独立拆出的用户输入组件
+                ChatInputBar(
+                    inputText = uiState.inputText,
+                    hasPendingQuestion = uiState.pendingQuestion != null,
+                    isPlanning = uiState.isPlanning,
+                    pendingFileUris = uiState.pendingFileUris,
+                    pendingImageUris = uiState.pendingImageUris,
+                    isGenerating = status.isRunning,
+                    onInputChanged = onInputChanged,
+                    onPickImagesClick = {
+                        imagePickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    },
+                    onPickFilesClick = {
+                        filePickerLauncher.launch(arrayOf("*/*"))
+                    },
+                    onRemoveFileUri = onRemoveFileUri,
+                    onRemoveImageUri = onRemoveImageUri,
+                    taskSelected = taskSelected,
+                    onToggleTask = if (canSelectTask) ({ taskSelected = !taskSelected }) else null,
+                    onSendClick = {
+                        if (taskSelected && canSelectTask) {
+                            taskSelected = false
+                            onSendTask.invoke(uiState.currentSessionId)
+                        } else {
+                            onSendMessage()
+                        }
+                    },
+                    onStopClick = { confirmingStop = true },
+                    isStopping = status.phase == AgentLoopUiPhase.Cancelling,
+                    voiceInput = voiceInput,
+                    isModelUpdating = uiState.modelGroupControls.isSwitching || isSwitchingPersona,
+                    personaControl = personaControl,
+                    modelControls = {
+                        ChatModelControls(
+                            state = uiState.modelGroupControls,
+                            enabled = !status.isRunning,
+                            onSelectGroup = onSelectModelGroup,
+                            onOpenSettings = onOpenSettings,
+                        )
+                    },
+                )
+            }
         }
+    }
+
+    if (confirmingStop && status.canStop) {
+        StopConversationDialog(
+            onConfirm = {
+                if (confirmingStop) {
+                    confirmingStop = false
+                    onStopGenerating()
+                }
+            },
+            onDismiss = { confirmingStop = false },
+        )
+    } else if (status.canStop) {
+        historyConfirmation { confirmingStop = true }
     }
 
     if (showSessionSheet) {
@@ -423,6 +534,61 @@ private fun SessionPickerBottomSheet(
                 }
             }
         }
+    }
+}
+
+@Preview(showBackground = true, widthDp = 360, heightDp = 640, name = "Chat - Streaming")
+@Composable
+private fun ChatStreamingPreview() {
+    val sample = ChatSession.Snapshot(
+        id = "sample",
+        title = "整理读书笔记",
+        createdAtMillis = 1L,
+        updatedAtMillis = 1L,
+        items = listOf(ChatItem.UserMessage(id = "question", content = "帮我列一个读书笔记提纲")),
+        history = emptyList(),
+    )
+    val restored = sample.copy(id = "restored", title = "上次的对话", items = emptyList())
+    var selected by remember { mutableStateOf(sample.id) }
+    val source = remember {
+        object : AgentLoopUiSource {
+            private val round = AgentRound(1, 1)
+            private val stream = MutableStateFlow(
+                AgentLoopUiSnapshot(
+                    sessionId = sample.id,
+                    phase = AgentLoopUiPhase.Streaming,
+                    round = round,
+                    preview = "可以分成三部分。\n\n1. 这本书想回答什么问题？\n2. 作者给出了哪些证据？",
+                ),
+            )
+            private val interrupted = MutableStateFlow(AgentLoopUiSnapshot(restored.id, AgentLoopUiPhase.Interrupted))
+
+            override fun snapshots(sessionId: String) = if (sessionId == sample.id) stream else interrupted
+
+            override fun stop(sessionId: String, runId: Long) {
+                if (sessionId == sample.id && runId == round.runId) {
+                    stream.value = AgentLoopUiSnapshot(sample.id, AgentLoopUiPhase.Cancelled, round)
+                }
+            }
+        }
+    }
+    val state = ChatUiState(
+        sessions = listOf(sample, restored),
+        currentSessionId = selected,
+        isModelConfigured = true,
+    )
+    val status = state.collectLoopStatus(source)
+    MaidTheme(dynamicColor = false) {
+        ChatScreenContent(
+            uiState = state,
+            loopStatus = status,
+            onOpenSettings = {},
+            onSelectSession = { selected = it },
+            onCreateNewSession = {},
+            onInputChanged = {},
+            onSendMessage = {},
+            onStopGenerating = { status.confirmStop(state, source) {} },
+        )
     }
 }
 

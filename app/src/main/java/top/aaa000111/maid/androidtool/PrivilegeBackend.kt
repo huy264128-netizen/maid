@@ -22,6 +22,7 @@ import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import com.rosan.dhizuku.api.Dhizuku
 import top.aaa000111.maid.accessibility.MaidAccessibilityService
+import top.aaa000111.maid.settings.ModelSafetyRepository
 import top.aaa000111.maid.shizuku.ShellCommandExecutor
 import top.aaa000111.maid.shizuku.ShellCommandResult
 import top.aaa000111.maid.shizuku.ShizukuManager
@@ -90,18 +91,31 @@ internal object PrivilegeBackend {
         timeoutMillis: Long = ShellCommandExecutor.DEFAULT_TIMEOUT_MS,
         preferRoot: Boolean = false,
     ): ShellCommandResult {
-        if (preferRoot && isRootAvailable()) {
+        val safetyConfig = ModelSafetyRepository.getSafetyConfigOrDefault()
+        val rootAllowed = safetyConfig.allowRootOperations
+        if (preferRoot && rootAllowed && isRootAvailable()) {
             return execRootShell(shellCommand, workingDir, timeoutMillis)
         }
         if (isShizukuReady()) {
+            if (isRootShizukuReady() && !rootAllowed) {
+                return ShellCommandResult.failure(
+                    "Blocked by Model Safety Policy (${safetyConfig.safetyLevel.name}): " +
+                        "Shizuku is running as UID 0 (Root) and Root operations are disabled.",
+                )
+            }
             return ShizukuManager.execShell(
                 shellCommand = shellCommand,
                 workingDir = workingDir,
                 timeoutMillis = timeoutMillis,
             )
         }
-        if (isRootAvailable()) {
+        if (rootAllowed && isRootAvailable()) {
             return execRootShell(shellCommand, workingDir, timeoutMillis)
+        }
+        if (!rootAllowed && isRootAvailable()) {
+            return ShellCommandResult.failure(
+                "Blocked by Model Safety Policy (${safetyConfig.safetyLevel.name}): Root fallback is disabled.",
+            )
         }
         return ShellCommandResult.failure("Neither Shizuku nor Root permission is available")
     }

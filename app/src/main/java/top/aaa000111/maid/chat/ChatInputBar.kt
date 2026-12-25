@@ -17,8 +17,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -39,6 +41,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -69,17 +73,23 @@ fun ChatInputBar(
     modelControls: @Composable () -> Unit = {},
     personaControl: @Composable () -> Unit = {},
     voiceInput: ChatVoiceInput? = null,
+    isStopping: Boolean = false,
+    taskSelected: Boolean = false,
+    onToggleTask: (() -> Unit)? = null,
 ) {
     val hasAttachments = pendingFileUris.isNotEmpty() || pendingImageUris.isNotEmpty()
-    val allowExternalInput = hasPendingQuestion || isPlanning
-    val allowEditingAndSend = !isGenerating || allowExternalInput
-    val canSend = (inputText.isNotBlank() || hasAttachments) && allowEditingAndSend && !isModelUpdating
-    val showSendForExternalInput = allowExternalInput && canSend
-    val showStopAction = isGenerating && !showSendForExternalInput
-    val showVoiceAction = voiceInput != null && !isGenerating && !isModelUpdating &&
+    val actions = chatInputActions(
+        isGenerating = isGenerating,
+        isStopping = isStopping,
+        hasExternalInput = hasPendingQuestion || isPlanning,
+        hasDraft = inputText.isNotBlank() || hasAttachments,
+        isModelUpdating = isModelUpdating,
+    )
+    val allowEditingAndSend = actions.allowInput
+    val showVoiceAction = voiceInput != null && !actions.showStop && !isModelUpdating &&
         !hasAttachments && inputText.isBlank()
-    val isRecordingVoice = !isGenerating && voiceInput?.recording == true
-    val isProcessingVoice = !isGenerating && voiceInput?.processing == true
+    val isRecordingVoice = !actions.showStop && voiceInput?.recording == true
+    val isProcessingVoice = !actions.showStop && voiceInput?.processing == true
     var previewingImageUri by rememberSaveable { mutableStateOf<String?>(null) }
 
     Surface(
@@ -165,10 +175,13 @@ fun ChatInputBar(
                         }
                     }
 
-                    if (inputText.isNotEmpty() && allowEditingAndSend) {
-                        TextButton(onClick = { onInputChanged("") }) {
-                            Text(text = stringResource(R.string.chat_clear_input))
-                        }
+                    if (onToggleTask != null) {
+                        FilterChip(
+                            selected = taskSelected,
+                            enabled = allowEditingAndSend,
+                            onClick = onToggleTask,
+                            label = { Text(stringResource(R.string.chat_loop_task)) },
+                        )
                     }
                     Row(
                         modifier = Modifier.weight(1f),
@@ -180,6 +193,15 @@ fun ChatInputBar(
                     }
                 }
 
+                if (taskSelected || (onToggleTask != null && hasAttachments)) {
+                    Text(
+                        text = stringResource(
+                            if (taskSelected) R.string.chat_loop_task_hint else R.string.chat_loop_attachments_hint,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (taskSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 // 主输入区 + 发送/停止按钮
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -190,12 +212,23 @@ fun ChatInputBar(
                         value = inputText,
                         onValueChange = onInputChanged,
                         modifier = Modifier.weight(1f),
+                        trailingIcon = if (inputText.isNotEmpty() && allowEditingAndSend) {
+                            {
+                                IconButton(onClick = { onInputChanged("") }) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_close),
+                                        contentDescription = stringResource(R.string.chat_clear_input),
+                                    )
+                                }
+                            }
+                        } else null,
                         placeholder = {
                             Text(
                                 text = stringResource(
                                     when {
                                         hasPendingQuestion -> R.string.chat_input_placeholder_question
                                         isPlanning -> R.string.chat_input_placeholder_planning
+                                        taskSelected -> R.string.chat_loop_task_placeholder
                                         else -> R.string.chat_input_placeholder
                                     },
                                 ),
@@ -213,48 +246,67 @@ fun ChatInputBar(
                         ),
                     )
 
-                    FilledIconButton(
-                        onClick = {
-                            when {
-                                isRecordingVoice || showVoiceAction -> voiceInput?.onClick()
-                                showStopAction -> onStopClick()
-                                else -> onSendClick()
-                            }
-                        },
-                        enabled = !isProcessingVoice &&
-                            (isRecordingVoice || showVoiceAction || showStopAction || canSend),
-                        colors = if (isRecordingVoice || showStopAction) {
-                            IconButtonDefaults.filledIconButtonColors(
+                    // An answer or planner update can be sent while Stop remains available.
+                    if (actions.showStop) {
+                        val stopLabel = stringResource(
+                            if (isStopping) R.string.chat_loop_cancelling else R.string.chat_loop_stop,
+                        )
+                        FilledIconButton(
+                            onClick = onStopClick,
+                            enabled = !isStopping,
+                            colors = IconButtonDefaults.filledIconButtonColors(
                                 containerColor = MaterialTheme.colorScheme.errorContainer,
                                 contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                            )
-                        } else {
-                            IconButtonDefaults.filledIconButtonColors()
-                        },
-                        modifier = Modifier
-                            .padding(bottom = 4.dp)
-                            .size(48.dp),
-                    ) {
-                        if (isProcessingVoice) {
-                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(
-                                painter = painterResource(
-                                    when {
-                                        isRecordingVoice || showStopAction -> R.drawable.ic_stop
-                                        showVoiceAction -> R.drawable.ic_mic
-                                        else -> R.drawable.ic_send
-                                    },
-                                ),
-                                contentDescription = stringResource(
-                                    when {
-                                        isRecordingVoice -> R.string.chat_voice_stop
-                                        showStopAction -> R.string.chat_stop
-                                        showVoiceAction -> R.string.chat_voice_start
-                                        else -> R.string.chat_send
-                                    },
-                                ),
-                            )
+                            ),
+                            modifier = Modifier
+                                .padding(bottom = 4.dp)
+                                .size(48.dp)
+                                .semantics { contentDescription = stopLabel },
+                        ) {
+                            if (isStopping) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(painterResource(R.drawable.ic_stop), contentDescription = null)
+                            }
+                        }
+                    }
+                    if (actions.allowInput) {
+                        FilledIconButton(
+                            onClick = {
+                                if (isRecordingVoice || showVoiceAction) voiceInput.onClick() else onSendClick()
+                            },
+                            enabled = !isProcessingVoice && (isRecordingVoice || showVoiceAction || actions.canSend),
+                            colors = if (isRecordingVoice) {
+                                IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                            } else {
+                                IconButtonDefaults.filledIconButtonColors()
+                            },
+                            modifier = Modifier.padding(bottom = 4.dp).size(48.dp),
+                        ) {
+                            if (isProcessingVoice) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(
+                                    painter = painterResource(
+                                        when {
+                                            isRecordingVoice -> R.drawable.ic_stop
+                                            showVoiceAction -> R.drawable.ic_mic
+                                            else -> R.drawable.ic_send
+                                        },
+                                    ),
+                                    contentDescription = stringResource(
+                                        when {
+                                            isRecordingVoice -> R.string.chat_voice_stop
+                                            showVoiceAction -> R.string.chat_voice_start
+                                            taskSelected -> R.string.chat_loop_task_send
+                                            else -> R.string.chat_send
+                                        },
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
@@ -270,6 +322,46 @@ fun ChatInputBar(
             onDismiss = { previewingImageUri = null },
         )
     }
+}
+
+internal data class ChatInputActions(
+    val allowInput: Boolean,
+    val showStop: Boolean,
+    val canSend: Boolean,
+)
+
+internal fun chatInputActions(
+    isGenerating: Boolean,
+    isStopping: Boolean,
+    hasExternalInput: Boolean,
+    hasDraft: Boolean,
+    isModelUpdating: Boolean,
+): ChatInputActions {
+    val allowInput = !isStopping && (!isGenerating || hasExternalInput)
+    return ChatInputActions(
+        allowInput = allowInput,
+        showStop = isGenerating || isStopping,
+        canSend = allowInput && hasDraft && !isModelUpdating,
+    )
+}
+
+@Composable
+internal fun StopConversationDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.chat_loop_stop_title)) },
+        text = { Text(stringResource(R.string.chat_loop_stop_text)) },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text(stringResource(R.string.chat_loop_stop_confirm), color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.chat_loop_stop_dismiss))
+            }
+        },
+    )
 }
 
 @Composable

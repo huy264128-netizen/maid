@@ -11,15 +11,15 @@ class SearchEngineManager(
     private val tools: ResearchInternalToolSet,
 ) : AgentManager("SEARCH", "search_engine") {
     @Tool
-    @LLMDescription("立即提交异步任务并返回 ID；必须调用 waitSearchTask 获取结果。执行通用网页搜索（分类：GENERAL_WEB，涵盖 SearXNG / DuckDuckGo / Brave / Bing / CN Bing / Qwant Lite / Mojeek，" +
-            "自动绕过被墙或限流引擎，经 Ksoup 清洗后默认由端侧 TinyModel 批量采纳相关条目）。",
+    @LLMDescription("立即提交异步任务并返回 ID；必须调用 waitSearchTask 获取结果。执行通用网页搜索（分类：GENERAL_WEB，使用本机 SearXNG JSON 接口，" +
+            "解析结构化结果后默认由端侧 TinyModel 批量采纳相关条目）。",
     )
     suspend fun searchWeb(
         @LLMDescription("搜索关键词，建议简洁精准")
         query: String,
         @LLMDescription("返回最大结果条数（1~20），默认 8")
         maxResults: Int = SearchQuery.DEFAULT_MAX_RESULTS,
-        @LLMDescription("可选：优先指定的通用引擎 ID（searxng / duckduckgo / brave / bing / cn_bing / qwant_lite / mojeek），留空自动路由")
+        @LLMDescription("可选：通用引擎 ID，目前仅 searxng，留空自动使用")
         engineId: String = "",
         @LLMDescription("是否并行联合多个可用通用引擎并按 URL 去重，默认 false")
         multiEngine: Boolean = false,
@@ -67,7 +67,7 @@ class SearchEngineManager(
     ): String = submitTask { tools.searchTechCommunity(query, maxResults, sortBy, useTinyModelFilter) }
 
     @Tool
-    @LLMDescription("立即提交异步任务并返回 ID；必须调用 waitSearchTask 获取结果。在百科参考源（Wikipedia）查证基础概念、术语定义与背景知识，支持中/英文自动路由。")
+    @LLMDescription("立即提交异步任务并返回 ID；必须调用 waitSearchTask 获取结果。通过 SearXNG 限定 Wikipedia 站点查证概念、术语与背景知识，支持中/英文。")
     suspend fun searchEncyclopedia(
         @LLMDescription("要查证的百科词条或概念关键词")
         query: String,

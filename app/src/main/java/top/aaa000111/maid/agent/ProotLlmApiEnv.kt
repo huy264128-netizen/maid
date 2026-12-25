@@ -170,6 +170,16 @@ object ProotLlmApiEnvResolver {
                 ""
             }
         },
+        customProfileApiKeyLoader: suspend (String) -> String? = { profileId ->
+            runCatching { LlmKeyRepository.getCustomProfileApiKey(profileId) }.getOrNull()
+        },
+        customProfileBaseUrlLoader: suspend (String) -> String? = { profileId ->
+            if (ModelConfigRepository.isReady) {
+                runCatching { ModelConfigRepository.resolveCustomBaseUrl(profileId) }.getOrNull()
+            } else {
+                null
+            }
+        },
     ): ProotLlmApiEnvBundle {
         val allConfigs = modelConfigsLoader()
         val normalizedCustomBaseUrl = normalizeCustomBaseUrl(customBaseUrlLoader())
@@ -263,7 +273,7 @@ object ProotLlmApiEnvResolver {
                 customProfileId != null &&
                 customProfileId != CustomProviderProfile.DEFAULT_ID
             val apiKey = if (isNonDefaultCustom) {
-                runCatching { LlmKeyRepository.getCustomProfileApiKey(customProfileId) }.getOrNull()
+                runCatching { customProfileApiKeyLoader(customProfileId) }.getOrNull()
                     ?.takeIf { it.isNotBlank() }
                     ?: loadedKeys[provider]
             } else {
@@ -279,8 +289,8 @@ object ProotLlmApiEnvResolver {
             secretValues += apiKey
             val spec = providerSpec(provider) ?: continue
             val baseUrl = when {
-                isNonDefaultCustom && ModelConfigRepository.isReady -> normalizeCustomBaseUrl(
-                    runCatching { ModelConfigRepository.resolveCustomBaseUrl(customProfileId) }.getOrNull(),
+                isNonDefaultCustom -> normalizeCustomBaseUrl(
+                    runCatching { customProfileBaseUrlLoader(customProfileId) }.getOrNull(),
                 ) ?: normalizedCustomBaseUrl
                 provider == LlmProvider.CUSTOM -> normalizedCustomBaseUrl
                 else -> spec.defaultBaseUrl
@@ -317,7 +327,8 @@ object ProotLlmApiEnvResolver {
         }
 
         val defaultProvider = primaryRole?.provider ?: primaryProviderSummary?.provider
-        val defaultApiKey = defaultProvider?.let { loadedKeys[it] }
+        val defaultApiKey = primaryRole?.let { envVars[it.apiKeyEnvVar] }
+            ?: defaultProvider?.let { loadedKeys[it] }
         val defaultModelId = primaryRole?.modelId
         val defaultBaseUrl = primaryRole?.baseUrl ?: primaryProviderSummary?.baseUrl
 

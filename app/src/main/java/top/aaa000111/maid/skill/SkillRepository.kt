@@ -30,12 +30,24 @@ class SkillRepository(private val root: Path) {
                 validatePath(path)
                 require(content.toByteArray(Charsets.UTF_8).size <= 128 * 1024) { "Skill file too large" }
             }
-            val (name, description) = SkillFrontmatter.parse(packageFiles["SKILL.md"] ?: error("Missing SKILL.md"))
+            val meta = SkillFrontmatter.parseMetadata(packageFiles["SKILL.md"] ?: error("Missing SKILL.md"))
+            val name = meta.name
             val index = readIndex()
             val previous = index[name]
             if (expectedVersion != null) check(previous?.versionHash == expectedVersion) { "Skill version conflict" }
             val version = hash(packageFiles)
-            val descriptor = SkillDescriptor(name, name, description, version, source)
+            val descriptor = SkillDescriptor(
+                id = name,
+                name = name,
+                description = meta.description,
+                versionHash = version,
+                source = source,
+                triggers = meta.triggers,
+                negativeTriggers = meta.negativeTriggers,
+                tags = meta.tags,
+                applicableAgents = meta.applicableAgents,
+                requiredPrivileges = meta.requiredPrivileges,
+            )
             val packagePath = versionPath(name, version)
             // 完整包作为单个不可变 JSON 写入；索引最后切换，崩溃时不会指向半个目录。
             if (!Files.exists(packagePath)) {
@@ -88,16 +100,49 @@ class SkillRepository(private val root: Path) {
         val index = json.parseToJsonElement(String(Files.readAllBytes(path), Charsets.UTF_8)).jsonObject
         return index.mapValues { (id, value) ->
             val o = value.jsonObject
-            SkillDescriptor(id, o.getValue("name").jsonPrimitive.content,
-                o.getValue("description").jsonPrimitive.content, o.getValue("versionHash").jsonPrimitive.content,
-                o["source"]?.jsonPrimitive?.content ?: "local")
+            fun stringList(key: String): List<String> =
+                o[key]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }?.filter { it.isNotBlank() }.orEmpty()
+
+            SkillDescriptor(
+                id = id,
+                name = o.getValue("name").jsonPrimitive.content,
+                description = o.getValue("description").jsonPrimitive.content,
+                versionHash = o.getValue("versionHash").jsonPrimitive.content,
+                source = o["source"]?.jsonPrimitive?.content ?: "local",
+                triggers = stringList("triggers"),
+                negativeTriggers = stringList("negativeTriggers"),
+                tags = stringList("tags"),
+                applicableAgents = stringList("applicableAgents")
+                    .map(::normalizeSkillAgentType)
+                    .toCollection(LinkedHashSet()),
+                requiredPrivileges = stringList("requiredPrivileges")
+                    .map { it.uppercase().replace('-', '_') }
+                    .toCollection(LinkedHashSet()),
+            )
         }.toMutableMap()
     }
 
     private fun writeIndex(index: Map<String, SkillDescriptor>) {
         atomicWrite(root.resolve("active.json"), JsonObject(index.mapValues { (_, d) -> buildJsonObject {
-            put("name", d.name); put("description", d.description)
-            put("versionHash", d.versionHash); put("source", d.source)
+            put("name", d.name)
+            put("description", d.description)
+            put("versionHash", d.versionHash)
+            put("source", d.source)
+            if (d.triggers.isNotEmpty()) {
+                put("triggers", JsonArray(d.triggers.map { JsonPrimitive(it) }))
+            }
+            if (d.negativeTriggers.isNotEmpty()) {
+                put("negativeTriggers", JsonArray(d.negativeTriggers.map { JsonPrimitive(it) }))
+            }
+            if (d.tags.isNotEmpty()) {
+                put("tags", JsonArray(d.tags.map { JsonPrimitive(it) }))
+            }
+            if (d.applicableAgents.isNotEmpty()) {
+                put("applicableAgents", JsonArray(d.applicableAgents.map { JsonPrimitive(it) }))
+            }
+            if (d.requiredPrivileges.isNotEmpty()) {
+                put("requiredPrivileges", JsonArray(d.requiredPrivileges.map { JsonPrimitive(it) }))
+            }
         } }).toString())
     }
 

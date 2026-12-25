@@ -3,6 +3,8 @@ package top.aaa000111.maid.runtime
 import MaidValue
 import android.content.Context
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import top.aaa000111.maid.androidtool.AlarmClockToolSet
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.androidtool.AppControlToolSet
@@ -19,6 +21,7 @@ import top.aaa000111.maid.androidtool.ToolsetPermissionCatalog
 import top.aaa000111.maid.androidtool.ToolsetPermissionSpec
 import top.aaa000111.maid.androidtool.UsageStatsToolSet
 import top.aaa000111.maid.androidtool.WindowToolSet
+import top.aaa000111.maid.settings.ModelSafetyRepository
 
 /**
  * 将应用内置的 13 个 Android 工具集（共 59 个 `@Tool` 能力）映射为 [MaidLangNativeEntry]，
@@ -978,6 +981,23 @@ internal object MaidLangBuiltInAndroidTools {
         implementation: (List<MaidValue>) -> MaidValue,
     ) {
         val privileges: Set<AndroidPrivilege> = spec.requiredPrivileges.toSet()
+        val guardedImplementation: (List<MaidValue>) -> MaidValue = { args ->
+            val safetyConfig = runBlocking { ModelSafetyRepository.getSafetyConfigOrDefault() }
+            val argumentsJson = when (name) {
+                "executeShell" -> buildJsonObject {
+                    put("command", JsonPrimitive(args.str(0)))
+                    put("preferRoot", JsonPrimitive(args.boolVal(3)))
+                }.toString()
+                "executeRootShell" -> buildJsonObject {
+                    put("command", JsonPrimitive(args.str(0)))
+                }.toString()
+                else -> ""
+            }
+            safetyConfig.evaluateToolCall(name, argumentsJson)?.let { blockedReason ->
+                throw SecurityException(blockedReason)
+            }
+            implementation(args)
+        }
         add(
             MaidLangNativeEntry(
                 declaration = MaidLangNativeDeclaration(
@@ -986,7 +1006,7 @@ internal object MaidLangBuiltInAndroidTools {
                     returnType = returnType,
                     description = description,
                 ),
-                implementation = implementation,
+                implementation = guardedImplementation,
                 toolsetId = spec.toolsetId,
                 requiredPrivileges = privileges,
             ),

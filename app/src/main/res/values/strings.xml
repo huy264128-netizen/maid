@@ -371,6 +371,21 @@
     <string name="settings_agent_steps_reset_done">已恢复默认智能体步数限制</string>
     <string name="settings_agent_steps_invalid_range">请输入有效的正整数：%1$s需 ≥ %2$d</string>
 
+    <string name="chat_loop_task">任务</string>
+    <string name="chat_loop_task_send">发送任务</string>
+    <string name="chat_loop_task_placeholder">描述本次任务</string>
+    <string name="chat_loop_task_hint">本次发送可使用任务工具，发送后恢复普通对话。</string>
+    <string name="chat_loop_attachments_hint">普通对话只发送附件信息和可直接输入的图片。需要处理文件时，请选择“任务”。</string>
+    <string name="chat_loop_summary">模型摘要 · %1$s</string>
+    <string name="chat_loop_history_title">允许检索这段对话的早期消息？</string>
+    <string name="chat_loop_history_detail">将从本会话的本地归档中检索，最多把三段相关内容发给当前模型。\n\n查询词\n%1$s</string>
+    <string name="chat_loop_history_allow">仅允许这一次</string>
+    <string name="chat_loop_history_deny">拒绝</string>
+    <string name="chat_loop_context_full">当前消息和附件超出了模型的上下文长度。请缩短内容或减少附件。</string>
+    <string name="chat_loop_incomplete">没有收到完整回复。本轮未保存为回答，请重新发送。</string>
+    <string name="chat_loop_connection_failed">模型请求中断，请检查网络后再试。</string>
+    <string name="chat_loop_access_failed">当前模型无法使用，请检查服务商的登录状态和模型配置。</string>
+    <string name="chat_loop_rate_limited">服务商限制了本次请求，请稍后再试。</string>
     <string name="chat_permission_request_title">请求工具集权限</string>
     <string name="chat_permission_request_badge_pending">待确认</string>
     <string name="chat_permission_request_badge_granted">已满足</string>
@@ -488,8 +503,9 @@
     <string name="settings_search_entry_summary_external_empty">外部 SearXNG · 尚未配置有效实例地址</string>
     <string name="settings_search_entry_summary_proot">本机 PRoot 托管 · 端口 %1$d（%2$s）</string>
     <string name="settings_search_title">联网调研与 SearXNG</string>
-    <string name="settings_search_intro_title">可配置的联网调研引擎</string>
-    <string name="settings_search_intro_desc">默认启用 10 个零常驻开销的内置搜索引擎（DuckDuckGo / Brave / Bing / Qwant / Mojeek / arXiv / GitHub / HN / Wikipedia，已剔除百度）。SearXNG 为可选配置，按需开启外部实例或本机 PRoot 容器托管。</string>
+    <string name="settings_search_intro_title">默认搜索服务</string>
+    <string name="settings_search_intro_desc">本机 SearXNG 始终启用，应用启动时会自动安装并启动，通用网页和百科搜索通过它完成，学术、代码与技术社区使用结构化接口。首次安装需要联网并占用额外存储空间。</string>
+    <string name="settings_search_retry">重试准备搜索服务</string>
     <string name="settings_search_mode_title">SearXNG 元搜索模式</string>
     <string name="settings_search_mode_disabled">关闭（默认轻量）</string>
     <string name="settings_search_mode_external">外部实例</string>
@@ -532,7 +548,7 @@
     <string name="settings_search_proot_uninstall_done">已卸载 PRoot 本机 SearXNG 并清理文件</string>
     <string name="settings_search_proot_log_title">最近一次运行/安装日志</string>
     <string name="settings_search_probe_title">搜索引擎可用性探测</string>
-    <string name="settings_search_probe_desc">并行测试全部 11 个搜索引擎在当前网络下的连通性与延迟（自动跳过被墙、反爬拦截或未启用的引擎）。</string>
+    <string name="settings_search_probe_desc">测试 SearXNG、arXiv、GitHub 和 Hacker News 在当前网络下的连通性与延迟。</string>
     <string name="settings_search_probe_action">探测全部引擎</string>
     <string name="settings_search_probe_running">正在并行探测…</string>
     <string name="settings_search_probe_available">可用 · %1$dms</string>
@@ -547,4 +563,10 @@
     <string name="settings_acknowledgements_section_models">端侧模型</string>
     <string name="settings_acknowledgements_section_projects">开源项目与框架</string>
     <string name="settings_acknowledgements_open_link_failed">无法打开链接：%1$s</string>
+    <string name="location_permission_title">对话位置上下文</string>
+    <string name="location_permission_description">授权后，Maid 可在任务的系统提示中加入坐标、地区、定位精度和采样时间，帮助理解附近、当地时间等问题。使用云端模型时这些信息会发送给模型服务商。普通对话不读取位置。你也可只授权大致位置。</string>
+    <string name="location_permission_granted">定位权限已授予</string>
+    <string name="location_permission_missing">未授权，提示词只会注明位置未知</string>
+    <string name="location_permission_request">授权定位</string>
+    <string name="location_permission_manage">管理定位权限</string>
 </resources>

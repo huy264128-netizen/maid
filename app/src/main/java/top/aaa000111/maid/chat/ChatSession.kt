@@ -24,74 +24,19 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import top.aaa000111.maid.agent.ChatAgent
 import top.aaa000111.maid.agent.ChatAgentManager
-import top.aaa000111.maid.agent.ChatAgentReply
+import top.aaa000111.maid.agent.loop.ConversationTurn
+import top.aaa000111.maid.agent.loop.HistoryRequest
+import top.aaa000111.maid.agent.loop.persistence.AgentSessionSnapshot
+import top.aaa000111.maid.agent.loop.persistence.SnapshotRunStatus
+import top.aaa000111.maid.agent.loop.persistence.forRestore
+import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiSnapshot
+import top.aaa000111.maid.agent.loop.presentation.restoredUiSnapshot
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.androidtool.ToolsetPermissionCatalog
 import top.aaa000111.maid.androidtool.ToolsetPermissionCheckResult
 import top.aaa000111.maid.androidtool.ToolsetPermissionSpec
 import top.aaa000111.maid.provider.LlmProvider
 import java.util.UUID
-
-/**
- * 保存其他模型或后台任务向用户发起的提问。
- *
- * @property content 向用户展示的提问文本（支持 Markdown）。
- * @property fileUris 提问附带的文件 URI 列表。
- * @property imageUris 提问附带的图片 URI 列表。
- * @property onInputAnswer 接收完整用户输入（文本、文件 URI、图片 URI）的可选回调函数。
- * @property onAnswer 接收用户回答文本的回调函数。
- */
-data class Question(
-    val content: String,
-    val fileUris: List<String> = emptyList(),
-    val imageUris: List<String> = emptyList(),
-    val onInputAnswer: ((UserInput) -> Unit)? = null,
-    val onAnswer: (String) -> Unit = {},
-) {
-    val normalizedFileUris: List<String>
-        get() = fileUris.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-
-    val normalizedImageUris: List<String>
-        get() = imageUris.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-
-    val hasAttachments: Boolean
-        get() = normalizedFileUris.isNotEmpty() || normalizedImageUris.isNotEmpty()
-
-    internal fun dispatchAnswer(userInput: UserInput) {
-        val normalized = userInput.normalized()
-        onInputAnswer?.invoke(normalized)
-        onAnswer(normalized.text)
-    }
-}
-
-/**
- * [ChatSession.input] 的处理结果。
- */
-sealed interface ChatInputResult {
-    data class QuestionAnswered(
-        val question: Question,
-        val answer: String,
-        val input: UserInput = UserInput(text = answer),
-    ) : ChatInputResult
-
-    data class QueuedForPlanner(
-        val input: UserInput,
-        val checkpointIndex: Int,
-        val queuedCount: Int,
-    ) : ChatInputResult
-
-    data class ModelReplied(
-        val reply: ChatAgentReply,
-    ) : ChatInputResult
-}
-
-/**
- * 将外部文件移入 [ChatSession] 内部目录后的返回结果，同时包含已注册的 [SessionAttachment] 与底层文件转移详情。
- */
-data class SessionFileMoveResult(
-    val attachment: SessionAttachment,
-    val transfer: SessionFileTransferResult,
-)
 
 /**
  * 单个对话会话的统一管理类，并作为 Koog [ToolSet] 将 [output] 暴露为工具：
@@ -119,6 +64,7 @@ class ChatSession(
     chatManager: ChatAgentManager? = null,
     internal val defaultTitlePrefix: String = DEFAULT_TITLE,
     private val privilegeChecker: (suspend (Set<AndroidPrivilege>) -> Set<AndroidPrivilege>)? = null,
+    restoredAgent: AgentSessionSnapshot? = null,
     private val onPersist: ((PersistedChatSession) -> Unit)? = null,
 ) : ToolSet {
 
@@ -141,6 +87,7 @@ class ChatSession(
         val sessionState: ChatSessionState = ChatSessionState.Idle,
         val pendingPlannerInputs: List<UserInput> = emptyList(),
         val activeToolCalls: List<String> = emptyList(),
+        val agentSnapshot: AgentSessionSnapshot? = null,
     ) {
         val itemCount: Int
             get() = items.size
@@ -230,6 +177,16 @@ class ChatSession(
     }
 
     private val _state: MutableStateFlow<Snapshot>
+    private val restored = try {
+        restoredAgent?.forRestore(id)
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+    internal val loopStatus = MutableStateFlow<AgentLoopUiSnapshot?>(
+        restored?.takeUnless { it.status == SnapshotRunStatus.IDLE }?.restoredUiSnapshot(),
+    )
+    internal val loopSnapshots = loopStatus.asStateFlow()
+    internal val historyRequest = MutableStateFlow<HistoryRequest?>(null)
 
     init {
         val initialFilePool = mergeNormalizedUris(
@@ -262,6 +219,7 @@ class ChatSession(
                     initialAttachments.filter { it.isImage }.map { it.uri },
                 ),
                 attachments = initialAttachments,
+                agentSnapshot = restored,
                 sessionState = ChatSessionState.Idle,
                 pendingPlannerInputs = emptyList(),
             ),
@@ -1013,10 +971,9 @@ class ChatSession(
         input: UserInput,
         chatAgent: ChatAgent? = null,
         chatManager: ChatAgentManager? = null,
-    ): ChatInputResult {
-        val normalizedInput = input.normalized()
-        require(!normalizedInput.isBlank) { "Input text or attachments must not be empty" }
+    ): ChatInputResult = inputForTurn(input, chatManager ?: chatAgent?.manager, conversation = null)
 
+    internal fun recordUserInput(normalizedInput: UserInput): ChatItem.UserMessage {
         val inputItem = appendUserItem(
             content = normalizedInput.text,
             fileUris = normalizedInput.fileUris,
@@ -1030,8 +987,25 @@ class ChatSession(
             input = normalizedInput,
             defaultTitlePrefix = defaultTitlePrefix,
         )
+        return inputItem
+    }
 
+    internal suspend fun inputForTurn(
+        input: UserInput,
+        chatManager: ChatAgentManager?,
+        conversation: ConversationTurn?,
+        supplementalOnly: Boolean = false,
+    ): ChatInputResult {
+        val normalizedInput = input.normalized()
+        require(!normalizedInput.isBlank) { "Input text or attachments must not be empty" }
+
+        val inputItem = conversation?.whileCurrent { recordUserInput(normalizedInput) }
+            ?: recordUserInput(normalizedInput)
         val decision = routeInputLocked(normalizedInput)
+        if (supplementalOnly && decision == InputDispatchDecision.ForwardToChatAgent) {
+            // The question/planning window closed after Send. This answer is never a new task.
+            throw CancellationException()
+        }
         when (decision) {
             is InputDispatchDecision.AnswerQuestion -> {
                 currentCoroutineContext()[TaskExecutionContext]?.recordInput("QUESTION_ANSWERED", inputItem.id)
@@ -1069,12 +1043,10 @@ class ChatSession(
             InputDispatchDecision.ForwardToChatAgent -> currentCoroutineContext()[TaskExecutionContext]?.recordInput("USER_REQUEST", inputItem.id)
         }
 
-        val manager = chatManager ?: chatAgent?.manager ?: defaultChatManager
-        val reply = manager.chatWithDetails(
-            input = normalizedInput,
-            session = this,
-        )
-        if (reply.content.isNotBlank()) {
+        val manager = chatManager ?: defaultChatManager
+        val reply = manager.chatWithDetails(normalizedInput, this, conversation)
+        // Conversation commits the assistant item with both history messages under the turn lock.
+        if (conversation == null && reply.content.isNotBlank()) {
             val outputItem = outputMarkdown(
                 markdown = reply.content,
                 provider = reply.provider,
@@ -1685,6 +1657,31 @@ class ChatSession(
         }
     }
 
+    internal fun setAgentSnapshot(snapshot: AgentSessionSnapshot?) {
+        require(snapshot == null || snapshot.sessionId == id)
+        updateState(touchTimestamp = false) { it.copy(agentSnapshot = snapshot) }
+    }
+
+    /** The final bubble, model history and idle marker must agree even across process death. */
+    internal fun commitConversation(
+        userMessage: String,
+        userAttachments: List<Attachment>,
+        assistant: ChatItem.AssistantMessage,
+    ) {
+        updateState(touchTimestamp = true) { current ->
+            val saved = checkNotNull(current.agentSnapshot)
+            check(saved.status == SnapshotRunStatus.RUNNING)
+            current.copy(
+                items = current.items + assistant,
+                history = current.history + listOf(
+                    Message.User(userMessage, RequestMetaInfo.Empty, userAttachments),
+                    Message.Assistant(assistant.markdown, ResponseMetaInfo.Empty),
+                ),
+                agentSnapshot = saved.copy(status = SnapshotRunStatus.IDLE),
+            )
+        }
+    }
+
     fun recordExchange(
         userMessage: String,
         assistantReply: String,
@@ -1732,7 +1729,8 @@ class ChatSession(
                 current.attachments.isEmpty() &&
                 current.pendingQuestions.isEmpty() &&
                 current.pendingPlannerInputs.isEmpty() &&
-                pendingPermissionRequests.isEmpty()
+                pendingPermissionRequests.isEmpty() &&
+                current.agentSnapshot == null
             ) {
                 return
             }
@@ -1746,6 +1744,7 @@ class ChatSession(
                 fileUriPool = emptyList(),
                 imageUriPool = emptyList(),
                 attachments = emptyList(),
+                agentSnapshot = null,
                 pendingQuestions = emptyList(),
                 pendingPlannerInputs = emptyList(),
                 activeToolCalls = emptyList(),
@@ -1764,14 +1763,15 @@ class ChatSession(
     }
 
     /**
-     * 基于当前会话的短期对话历史构建 Koog [Prompt]。
+     * 基于当前会话的短期对话历史构建 Koog [Prompt]；传入 [historyOverride] 时仅使用指定的滑动热窗口历史。
      */
     fun buildPrompt(
         systemPrompt: String,
         temperature: Double,
         promptId: String = DEFAULT_PROMPT_ID,
+        historyOverride: List<Message>? = null,
     ): Prompt {
-        val historySnapshot = historySnapshot()
+        val historySnapshot = historyOverride ?: historySnapshot()
         return prompt(
             id = promptId,
             params = LLMParams(temperature = temperature),
@@ -1890,6 +1890,7 @@ class ChatSession(
             fileUriPool = snapshot.fileUriPool,
             imageUriPool = snapshot.imageUriPool,
             attachments = snapshot.attachments,
+            agentSnapshot = snapshot.agentSnapshot,
         )
 
     private fun hasPersistentChange(previous: Snapshot, next: Snapshot): Boolean {
@@ -1898,7 +1899,8 @@ class ChatSession(
             previous.history != next.history ||
             previous.fileUriPool != next.fileUriPool ||
             previous.imageUriPool != next.imageUriPool ||
-            previous.attachments != next.attachments
+            previous.attachments != next.attachments ||
+            previous.agentSnapshot != next.agentSnapshot
     }
 
     private inline fun updateState(
@@ -1933,18 +1935,7 @@ class ChatSession(
         internal fun mergeNormalizedUris(
             existing: Iterable<String>,
             incoming: Iterable<String>,
-        ): List<String> {
-            val result = LinkedHashSet<String>()
-            existing.forEach { raw ->
-                val trimmed = raw.trim()
-                if (trimmed.isNotEmpty()) result.add(trimmed)
-            }
-            incoming.forEach { raw ->
-                val trimmed = raw.trim()
-                if (trimmed.isNotEmpty()) result.add(trimmed)
-            }
-            return result.toList()
-        }
+        ): List<String> = ChatAttachmentListOps.mergeNormalizedUris(existing, incoming)
 
         internal fun mergeAttachmentsWithUris(
             existing: Iterable<SessionAttachment>,
@@ -1954,34 +1945,15 @@ class ChatSession(
             imageDescriptions: Map<String, String> = emptyMap(),
             fileNames: Map<String, String> = emptyMap(),
             imageNames: Map<String, String> = emptyMap(),
-        ): List<SessionAttachment> {
-            var currentList = existing.map { it.normalized() }.filter { it.id.isNotEmpty() && it.uri.isNotEmpty() }
-            imageUris.forEach { rawUri ->
-                val trimmed = rawUri.trim()
-                if (trimmed.isNotEmpty()) {
-                    currentList = upsertAttachmentInList(
-                        existing = currentList,
-                        uri = trimmed,
-                        isImage = true,
-                        description = imageDescriptions[trimmed].orEmpty(),
-                        fileName = imageNames[trimmed].orEmpty(),
-                    ).first
-                }
-            }
-            fileUris.forEach { rawUri ->
-                val trimmed = rawUri.trim()
-                if (trimmed.isNotEmpty()) {
-                    currentList = upsertAttachmentInList(
-                        existing = currentList,
-                        uri = trimmed,
-                        isImage = false,
-                        description = fileDescriptions[trimmed].orEmpty(),
-                        fileName = fileNames[trimmed].orEmpty(),
-                    ).first
-                }
-            }
-            return currentList
-        }
+        ): List<SessionAttachment> = ChatAttachmentListOps.mergeAttachmentsWithUris(
+            existing = existing,
+            fileUris = fileUris,
+            imageUris = imageUris,
+            fileDescriptions = fileDescriptions,
+            imageDescriptions = imageDescriptions,
+            fileNames = fileNames,
+            imageNames = imageNames,
+        )
 
         private fun upsertAttachmentInList(
             existing: List<SessionAttachment>,
@@ -1992,94 +1964,26 @@ class ChatSession(
             fileName: String = "",
             originalUri: String = uri,
             replaceExistingUri: Boolean = false,
-        ): Pair<List<SessionAttachment>, SessionAttachment> {
-            val trimmedUri = uri.trim()
-            val trimmedOriginal = originalUri.trim().ifEmpty { trimmedUri }
-            val trimmedDesc = description.trim()
-            val trimmedName = fileName.trim()
-            val matchedIndex = existing.indexOfFirst {
-                it.uri == trimmedUri ||
-                    it.originalUri == trimmedUri ||
-                    it.uri == trimmedOriginal ||
-                    it.originalUri == trimmedOriginal ||
-                    (preferredId != null && it.id == preferredId)
-            }
-            if (matchedIndex >= 0) {
-                val current = existing[matchedIndex]
-                val nextUri = if (replaceExistingUri && trimmedUri != current.originalUri) {
-                    trimmedUri
-                } else {
-                    current.uri
-                }
-                val updated = current.copy(
-                    uri = nextUri,
-                    originalUri = current.originalUri.ifBlank { trimmedOriginal },
-                    description = trimmedDesc.ifEmpty { current.description },
-                    fileName = trimmedName.ifEmpty { current.normalizedFileName },
-                )
-                return if (updated == current) {
-                    existing to current
-                } else {
-                    val mutable = existing.toMutableList()
-                    mutable[matchedIndex] = updated
-                    mutable to updated
-                }
-            }
-
-            val nextId = preferredId?.trim()?.takeIf { it.isNotEmpty() }
-                ?: generateNextAttachmentId(existing = existing, isImage = isImage)
-            val resolvedFileName = trimmedName.ifEmpty {
-                SessionAttachmentStorage.inferDisplayName(trimmedOriginal).ifEmpty {
-                    SessionAttachment.defaultFileNameFor(
-                        uri = trimmedOriginal,
-                        fallbackId = nextId,
-                        isImage = isImage,
-                    )
-                }
-            }
-            val resolvedDesc = trimmedDesc.ifEmpty {
-                SessionAttachment.defaultDescriptionFor(
-                    uri = trimmedOriginal,
-                    isImage = isImage,
-                    fileName = resolvedFileName,
-                )
-            }
-            val created = SessionAttachment(
-                id = nextId,
-                description = resolvedDesc,
-                uri = trimmedUri,
-                originalUri = trimmedOriginal,
-                isImage = isImage,
-                fileName = resolvedFileName,
-            )
-            return (existing + created) to created
-        }
+        ): Pair<List<SessionAttachment>, SessionAttachment> = ChatAttachmentListOps.upsertAttachmentInList(
+            existing = existing,
+            uri = uri,
+            isImage = isImage,
+            description = description,
+            preferredId = preferredId,
+            fileName = fileName,
+            originalUri = originalUri,
+            replaceExistingUri = replaceExistingUri,
+        )
 
         private fun generateNextAttachmentId(
             existing: List<SessionAttachment>,
             isImage: Boolean,
-        ): String {
-            val prefix = if (isImage) "img_" else "file_"
-            val usedIds = existing.mapTo(HashSet()) { it.id }
-            var index = existing.count { it.isImage == isImage } + 1
-            while ("$prefix$index" in usedIds) {
-                index++
-            }
-            return "$prefix$index"
-        }
+        ): String = ChatAttachmentListOps.generateNextAttachmentId(existing, isImage)
 
-        private fun extractFileUrisFromItem(item: ChatItem): List<String> = when (item) {
-            is ChatItem.UserMessage -> item.fileUris
-            is ChatItem.AssistantMessage -> item.fileUris
-            is ChatItem.FileCardItem -> if (!item.isImage && item.uri.isNotBlank()) listOf(item.uri) else emptyList()
-            else -> emptyList()
-        }
+        private fun extractFileUrisFromItem(item: ChatItem): List<String> =
+            ChatAttachmentListOps.extractFileUrisFromItem(item)
 
-        private fun extractImageUrisFromItem(item: ChatItem): List<String> = when (item) {
-            is ChatItem.UserMessage -> item.imageUris
-            is ChatItem.AssistantMessage -> item.imageUris
-            is ChatItem.FileCardItem -> if (item.isImage && item.uri.isNotBlank()) listOf(item.uri) else emptyList()
-            else -> emptyList()
-        }
+        private fun extractImageUrisFromItem(item: ChatItem): List<String> =
+            ChatAttachmentListOps.extractImageUrisFromItem(item)
     }
 }

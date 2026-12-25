@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -96,6 +97,9 @@ data class ModelSafetyConfig(
     }
 
     fun isToolAllowed(toolName: String): Boolean {
+        if (this == STRICT && toolName in STRICT_ONLY_BLOCKED_TOOLS) {
+            return false
+        }
         val category = categoryForTool(toolName) ?: return true
         return isCategoryAllowed(category)
     }
@@ -109,10 +113,27 @@ data class ModelSafetyConfig(
         toolName: String,
         argumentsJson: String = "",
     ): String? {
+        if (this == STRICT && toolName in STRICT_ONLY_BLOCKED_TOOLS) {
+            return "Blocked by Model Safety Policy (STRICT): " +
+                "mutating tool '$toolName' is disabled in strict protection mode."
+        }
+
         val category = categoryForTool(toolName)
         if (category != null && !isCategoryAllowed(category)) {
             return "Blocked by Model Safety Policy (${safetyLevel.name}): " +
                 "tool '$toolName' (${categoryLabel(category)}) is disabled in Settings -> 模型安全性."
+        }
+
+        if (toolName == "executeShell" && !allowRootOperations) {
+            if (extractPreferRootArgument(argumentsJson)) {
+                return "Blocked by Model Safety Policy (${safetyLevel.name}): " +
+                    "executeShell with preferRoot=true requires ${categoryLabel(SensitiveToolCategory.ROOT_OPERATIONS)} in Settings -> 模型安全性."
+            }
+            val cmdText = extractCommandArgument(argumentsJson)
+            if (containsRootEscalationCommand(cmdText)) {
+                return "Blocked by Model Safety Policy (${safetyLevel.name}): " +
+                    "root escalation command in executeShell requires ${categoryLabel(SensitiveToolCategory.ROOT_OPERATIONS)} in Settings -> 模型安全性."
+            }
         }
 
         if (blockDangerousShellCommands && isShellCommandTool(toolName)) {
@@ -151,6 +172,9 @@ data class ModelSafetyConfig(
             }
             if (blocked.isNotEmpty()) {
                 appendLine("- 当前禁止的敏感操作类别：${blocked.joinToString("、")}（请勿尝试调用，若任务必需请如实告知用户前往「设置 -> 模型安全性」开启）")
+            }
+            if (this@ModelSafetyConfig == STRICT) {
+                appendLine("- 严格保护模式已拦截文件写入/删除及系统设置修改工具。")
             }
             if (blockDangerousShellCommands) {
                 appendLine("- 高危 Shell 命令拦截已启用：禁止执行卸载/清除应用数据、删除系统或大量文件、重启关机、格式化分区等破坏性指令。")
@@ -193,6 +217,15 @@ data class ModelSafetyConfig(
 
         private val jsonParser = Json { ignoreUnknownKeys = true }
 
+        private val STRICT_ONLY_BLOCKED_TOOLS: Set<String> = setOf(
+            "writeTextFile",
+            "createDirectory",
+            "copyOrMoveFile",
+            "deleteFileOrDirectory",
+            "setScreenBrightness",
+            "setScreenOffTimeout",
+        )
+
         private val TOOL_CATEGORY_MAP: Map<String, SensitiveToolCategory> = mapOf(
             "executeShell" to SensitiveToolCategory.SHELL_EXECUTION,
             "forceStopPackage" to SensitiveToolCategory.APP_LIFECYCLE_CONTROL,
@@ -209,25 +242,32 @@ data class ModelSafetyConfig(
             "executeProotLinuxTaskWithLlmApi" to SensitiveToolCategory.LOCAL_LLM_API_KEY_ACCESS,
         )
 
+        private const val PATH_PREFIX = """(?:\.?/(?:[\w.-]+/)*)?"""
+        private const val CMD_PREFIX = """(?:^|[;&|\n`]|&&|\|\||\$\()\s*(?:$PATH_PREFIX(?:env|command|nohup|busybox|toybox)\s+)*$PATH_PREFIX"""
+
+        private val ROOT_ESCALATION_REGEX = Regex(
+            """(?i)$CMD_PREFIX(su|magisk|ksud|apatch)(\s|$)""",
+        )
+
         private val DANGEROUS_SHELL_RULES: List<Pair<String, Regex>> = listOf(
             "recursive delete (rm -rf / rm -r)" to Regex(
-                """(?i)(^|[;&|\s])rm\s+[^\n]*-[^\s]*r[^\s]*f|(^|[;&|\s])rm\s+[^\n]*-[^\s]*f[^\s]*r|(^|[;&|\s])rm\s+[^\n]*\s+/($|\s)""",
+                """(?i)$CMD_PREFIX(?:rm\s+[^\n;]*(?:--recursive|-[^\s;]*r[^\s;]*f|-[^\s;]*f[^\s;]*r|-[^\s;]*r\b[^\n;]*\s+-[^\s;]*f|-[^\s;]*f\b[^\n;]*\s+-[^\s;]*r)|rm\s+[^\n;]*\s+/(?:\*|\s|$))""",
             ),
             "package uninstall / data wipe (pm uninstall / pm clear)" to Regex(
-                """(?i)(^|[;&|\s])pm\s+(uninstall|clear|disable-user|disable)\b""",
+                """(?i)$CMD_PREFIX(?:pm|cmd\s+package)\s+(?:uninstall|clear|disable-user|disable|suspend)\b""",
             ),
             "device reboot / shutdown" to Regex(
-                """(?i)(^|[;&|\s])(reboot|shutdown|poweroff|svc\s+power\s+(shutdown|reboot)|setprop\s+sys\.powerctl)\b""",
+                """(?i)$CMD_PREFIX(?:reboot|shutdown|poweroff|svc\s+power\s+(?:shutdown|reboot)|setprop\s+sys\.powerctl)\b""",
             ),
             "filesystem format / raw block write (mkfs / dd / wipefs)" to Regex(
-                """(?i)(^|[;&|\s])(mkfs(\.[a-z0-9_]+)?|wipefs|dd\s+if=|format\s+/)""",
+                """(?i)$CMD_PREFIX(?:mkfs(?:\.[a-z0-9_]+)?|wipefs|dd\s+[^\n;]*(?:if=|of=/dev/)|format\s+/)""",
             ),
             "fork bomb" to Regex(""":\(\)\s*\{"""),
-            "root permission mass override (chmod/chown 777 /)" to Regex(
-                """(?i)(^|[;&|\s])(chmod|chown)\s+[^\n]*-R[^\n]*\s+/(\s|$)""",
+            "root permission mass override (chmod/chown -R /)" to Regex(
+                """(?i)$CMD_PREFIX(?:chmod|chown)\s+[^\n;]*-R[^\n;]*\s+/(?:\s|$)""",
             ),
             "locksettings or system settings wipe" to Regex(
-                """(?i)(^|[;&|\s])(locksettings\s+clear|settings\s+delete)\b""",
+                """(?i)$CMD_PREFIX(?:locksettings\s+clear|settings\s+delete)\b""",
             ),
         )
 
@@ -263,6 +303,21 @@ data class ModelSafetyConfig(
             return commandField ?: trimmed
         }
 
+        internal fun extractPreferRootArgument(argumentsJson: String): Boolean {
+            val trimmed = argumentsJson.trim()
+            if (trimmed.isEmpty()) return false
+            val parsed = runCatching {
+                jsonParser.parseToJsonElement(trimmed) as? JsonObject
+            }.getOrNull() ?: return false
+            return parsed["preferRoot"]?.jsonPrimitive?.booleanOrNull == true
+        }
+
+        internal fun containsRootEscalationCommand(commandText: String): Boolean {
+            val normalized = commandText.trim()
+            if (normalized.isEmpty()) return false
+            return ROOT_ESCALATION_REGEX.containsMatchIn(normalized)
+        }
+
         internal fun findDangerousShellPattern(commandText: String): String? {
             val normalized = commandText.trim()
             if (normalized.isEmpty()) return null
@@ -289,8 +344,11 @@ object ModelSafetyRepository {
     @Volatile
     private var appContext: Context? = null
 
+    @Volatile
+    private var testConfigOverride: ModelSafetyConfig? = null
+
     val isReady: Boolean
-        get() = appContext != null
+        get() = appContext != null || testConfigOverride != null
 
     fun init(context: Context) {
         if (appContext != null) return
@@ -301,21 +359,32 @@ object ModelSafetyRepository {
         }
     }
 
+    internal fun setSafetyConfigForTest(config: ModelSafetyConfig?) {
+        testConfigOverride = config
+    }
+
     private fun requireContext(): Context {
         return appContext ?: error("ModelSafetyRepository must be initialized via init(context) first")
     }
 
     fun observeSafetyConfig(): Flow<ModelSafetyConfig> {
         return requireContext().modelSafetyDataStore.data
-            .map { prefs -> readFromPreferences(prefs) }
+            .map { prefs -> testConfigOverride ?: readFromPreferences(prefs) }
             .flowOn(Dispatchers.IO)
     }
 
     suspend fun getSafetyConfig(): ModelSafetyConfig = withContext(Dispatchers.IO) {
-        readFromPreferences(requireContext().modelSafetyDataStore.data.first())
+        testConfigOverride ?: readFromPreferences(requireContext().modelSafetyDataStore.data.first())
+    }
+
+    suspend fun getSafetyConfigOrDefault(): ModelSafetyConfig {
+        testConfigOverride?.let { return it }
+        if (appContext == null) return ModelSafetyConfig.DEFAULT
+        return getSafetyConfig()
     }
 
     suspend fun saveSafetyConfig(config: ModelSafetyConfig) {
+        testConfigOverride = null
         withContext(Dispatchers.IO) {
             requireContext().modelSafetyDataStore.edit { prefs ->
                 prefs[KEY_ALLOW_SHELL] = config.allowShellExecution

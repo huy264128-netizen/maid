@@ -14,13 +14,20 @@ class SkillToolSet(
     private val context: SkillExecutionContext,
 ) : ToolSet {
     @Tool
-    @LLMDescription("List or search reusable skills by ID, name or description. Returns metadata only; read the relevant skill before following it.")
+    @LLMDescription("List or search reusable skills by ID, name, description, triggers or tags. Returns metadata only; read the relevant skill before following it.")
     fun listSkills(
         @LLMDescription("Optional search text or exact skill ID; empty lists available skills") query: String = "",
     ): String = buildJsonArray {
-        SkillResolver.resolve(context, query).forEach { skill -> add(buildJsonObject {
-            put("id", skill.id); put("description", skill.description); put("version", skill.versionHash)
-        }) }
+        SkillResolver.resolve(context, query).forEach { skill ->
+            add(buildJsonObject {
+                put("id", skill.id)
+                put("description", skill.description)
+                put("version", skill.versionHash)
+                if (skill.tags.isNotEmpty()) {
+                    put("tags", JsonArray(skill.tags.map { JsonPrimitive(it) }))
+                }
+            })
+        }
     }.toString()
 
     @Tool
@@ -31,10 +38,14 @@ class SkillToolSet(
     ): String {
         val descriptor = context.catalog[skillId] ?: return "Skill not found in this task's catalog."
         val content = repository.read(skillId, descriptor.versionHash, filePath)
-        currentCoroutineContext()[TaskExecutionContext]?.recordSkill(descriptor, filePath)
+        val task = currentCoroutineContext()[TaskExecutionContext]
+        val activationMode = if (task?.isRecommendedSkill(skillId) == true) "RECOMMENDED" else "MANUAL"
+        task?.recordSkill(descriptor, filePath, activationMode = activationMode)
         return buildJsonObject {
-            put("skillId", descriptor.id); put("version", descriptor.versionHash)
-            put("filePath", filePath); put("content", content)
+            put("skillId", descriptor.id)
+            put("version", descriptor.versionHash)
+            put("filePath", filePath)
+            put("content", content)
         }.toString()
     }
 

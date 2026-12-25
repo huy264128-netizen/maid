@@ -178,4 +178,53 @@ class LlmProviderRegistryAndCacheTest {
         assertNull(AppRuntime.getCachedRoleExecutor(ModelRole.FAST_CHEAP))
         assertFalse(AppRuntime.fastCheapExecutor != null)
     }
+
+    @Test
+    fun appRuntime_evictionClosesAutoCloseableExecutorOnlyWhenUnreferenced() {
+        var closedCount = 0
+        val closeableExec = object : PromptExecutor, AutoCloseable {
+            override suspend fun execute(
+                prompt: Prompt,
+                model: LLModel,
+                tools: List<ToolDescriptor>,
+            ): List<Message.Response> = emptyList()
+
+            override fun executeStreaming(
+                prompt: Prompt,
+                model: LLModel,
+                tools: List<ToolDescriptor>,
+            ): Flow<StreamFrame> = emptyFlow()
+
+            override suspend fun moderate(
+                prompt: Prompt,
+                model: LLModel,
+            ): ModerationResult = throw UnsupportedOperationException()
+
+            override fun close() {
+                closedCount++
+            }
+        }
+
+        // 两个角色共享同一个执行器实例时，淘汰其中一个角色不应提前关闭执行器
+        AppRuntime.cacheRoleExecutor(
+            ModelRole.FAST_CHEAP,
+            CachedRoleExecutor(LlmProvider.OPENAI, null, "gpt-4o-mini", closeableExec),
+        )
+        AppRuntime.cacheRoleExecutor(
+            ModelRole.FAST_VISION,
+            CachedRoleExecutor(LlmProvider.OPENAI, null, "gpt-4o-mini", closeableExec),
+        )
+
+        val replacement = DummyPromptExecutor("replacement")
+        AppRuntime.cacheRoleExecutor(
+            ModelRole.FAST_CHEAP,
+            CachedRoleExecutor(LlmProvider.GEMINI, null, "gemini-2.5-flash", replacement),
+        )
+        assertEquals(0, closedCount)
+
+        // 最后一个引用被淘汰后立即关闭底层客户端资源
+        AppRuntime.invalidateExecutorsForProvider(LlmProvider.OPENAI)
+        assertEquals(1, closedCount)
+    }
 }
+

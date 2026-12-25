@@ -12,10 +12,11 @@ import java.net.URI
  * - [fetch]：去除脚本、样式、导航与页脚噪音，优先提取 `<article>` / `<main>` 正文，适合阅读常规文章；
  * - [fetchRaw]：返回未经 Ksoup 清洗的原始响应文本（支持偏移分页），适合阅读原始 HTML、JSON、XML、Markdown、代码文件或排查页面源码。
  */
-class WebPageFetcher(
+class WebPageFetcher @JvmOverloads constructor(
     private val httpClient: SearchHttpClient,
     private val timeoutMillis: Long = SearchHttpClient.DEFAULT_PAGE_TIMEOUT_MS,
     private val context: Context? = null,
+    private val dnsResolver: ((String) -> List<InetAddress>)? = null,
 ) {
     /**
      * 抓取指定网页并用 Ksoup 清洗提取干净正文。
@@ -25,10 +26,7 @@ class WebPageFetcher(
         maxChars: Int = DEFAULT_MAX_CHARS,
     ): WebPageSnapshot {
         val normalizedUrl = validateTargetUrl(url)
-        val response = httpClient.get(
-            url = normalizedUrl,
-            timeoutMillis = timeoutMillis,
-        )
+        val response = fetchFollowingSafeRedirects(normalizedUrl)
         if (response.statusCode !in 200..299) {
             throw IllegalStateException("网页抓取失败（HTTP ${response.statusCode}）：$normalizedUrl")
         }
@@ -39,10 +37,11 @@ class WebPageFetcher(
             contentType.contains("json") ||
             contentType.contains("markdown")
 
+        val resolvedFinalUrl = response.finalUrl.ifBlank { normalizedUrl }
         val (title, extractedText) = if (isPlainText) {
             normalizedUrl to normalizeReadableText(response.body)
         } else {
-            extractHtml(response.body, response.finalUrl)
+            extractHtml(response.body, resolvedFinalUrl)
         }
 
         val truncated = extractedText.length > safeMaxChars
@@ -54,7 +53,7 @@ class WebPageFetcher(
 
         return WebPageSnapshot(
             requestedUrl = normalizedUrl,
-            finalUrl = response.finalUrl,
+            finalUrl = resolvedFinalUrl,
             title = title,
             content = finalContent,
             statusCode = response.statusCode,
@@ -72,10 +71,7 @@ class WebPageFetcher(
         offsetChars: Int = 0,
     ): RawWebPageSnapshot {
         val normalizedUrl = validateTargetUrl(url)
-        val response = httpClient.get(
-            url = normalizedUrl,
-            timeoutMillis = timeoutMillis,
-        )
+        val response = fetchFollowingSafeRedirects(normalizedUrl)
         if (response.statusCode !in 200..299) {
             throw IllegalStateException("原始页面抓取失败（HTTP ${response.statusCode}）：$normalizedUrl")
         }
@@ -90,7 +86,7 @@ class WebPageFetcher(
 
         return RawWebPageSnapshot(
             requestedUrl = normalizedUrl,
-            finalUrl = response.finalUrl,
+            finalUrl = response.finalUrl.ifBlank { normalizedUrl },
             contentType = response.contentType.ifBlank { "unknown" },
             statusCode = response.statusCode,
             content = slice,
@@ -98,6 +94,46 @@ class WebPageFetcher(
             totalCharLength = totalLen,
             truncated = truncated,
         )
+    }
+
+    private suspend fun fetchFollowingSafeRedirects(initialUrl: String): HttpFetchResponse {
+        var currentUrl = initialUrl
+        for (hop in 0..MAX_REDIRECT_HOPS) {
+            val response = httpClient.get(
+                url = currentUrl,
+                timeoutMillis = timeoutMillis,
+            )
+            if (response.statusCode in REDIRECT_STATUS_CODES) {
+                if (hop == MAX_REDIRECT_HOPS) {
+                    throw IllegalStateException("网页重定向次数过多（超过 $MAX_REDIRECT_HOPS 次）：$initialUrl")
+                }
+                val location = response.headers.entries
+                    .firstOrNull { it.key.equals("location", ignoreCase = true) }
+                    ?.value
+                    ?.trim()
+                    .orEmpty()
+                require(location.isNotEmpty()) {
+                    "网页重定向响应缺少 Location 头（HTTP ${response.statusCode}）：$currentUrl"
+                }
+                val resolvedTarget = runCatching {
+                    URI(currentUrl).resolve(location).toString()
+                }.getOrElse {
+                    throw IllegalArgumentException("无效的重定向目标地址：$location")
+                }
+                currentUrl = validateTargetUrl(resolvedTarget)
+                continue
+            }
+
+            if (response.finalUrl.isNotBlank() && response.finalUrl != currentUrl) {
+                validateTargetUrl(response.finalUrl)
+            }
+            return if (response.finalUrl.isBlank()) {
+                response.copy(finalUrl = currentUrl)
+            } else {
+                response
+            }
+        }
+        throw IllegalStateException("网页重定向次数过多：$initialUrl")
     }
 
     internal data class RenderedPage(val finalUrl: String, val title: String, val content: String)
@@ -141,13 +177,22 @@ class WebPageFetcher(
         return title to extractedText
     }
 
-    private fun validateTargetUrl(url: String): String {
+    private suspend fun validateTargetUrl(url: String): String {
         val normalizedUrl = url.trim()
         require(SearchEngine.isValidHttpUrl(normalizedUrl)) {
             "仅支持有效的 http/https 网页链接：$normalizedUrl"
         }
         require(!isDisallowedLocalTarget(normalizedUrl)) {
             "禁止抓取本机或内网保留地址：$normalizedUrl"
+        }
+        val resolver = dnsResolver
+        if (resolver != null) {
+            val isPublic = withContext(Dispatchers.IO) {
+                PublicUrlGuard.isPublicResolvedUrl(normalizedUrl, resolver)
+            }
+            require(isPublic) {
+                "禁止抓取解析至本机或内网保留地址的链接：$normalizedUrl"
+            }
         }
         return normalizedUrl
     }
@@ -157,6 +202,8 @@ class WebPageFetcher(
         const val MAX_ALLOWED_CHARS = 24_000
         const val DEFAULT_RAW_MAX_CHARS = 8_000
         const val MAX_ALLOWED_RAW_CHARS = 32_000
+        private const val MAX_REDIRECT_HOPS = 5
+        private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
 
         internal fun normalizeReadableText(raw: String): String {
             return raw
@@ -168,24 +215,7 @@ class WebPageFetcher(
         }
 
         internal fun isDisallowedLocalTarget(url: String): Boolean {
-            val host = runCatching { URI(url).host.orEmpty().lowercase() }.getOrDefault("")
-            if (host.isEmpty()) return true
-            if (host == "localhost" || host == "127.0.0.1" || host == "::1" || host.endsWith(".local")) {
-                return true
-            }
-            // 如果是纯 IP 字面量，拦截私网/环回/链路本地地址（不触发在线 DNS 解析）
-            val isIpLiteral = host.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")) || host.contains(":")
-            if (isIpLiteral) {
-                val address = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
-                if (address.isLoopbackAddress ||
-                    address.isAnyLocalAddress ||
-                    address.isLinkLocalAddress ||
-                    address.isSiteLocalAddress
-                ) {
-                    return true
-                }
-            }
-            return false
+            return PublicUrlGuard.isDisallowedHostSyntax(url)
         }
     }
 }

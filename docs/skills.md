@@ -6,18 +6,22 @@
 
 ## 使用
 
-内置 `task-verification` 技能介绍如何区分工具返回、结果验证和失败排查。可以在聊天中要求“使用 task-verification 技能检查这次任务的结果”。
+内置 `task-verification` 技能介绍如何区分工具返回、结果验证和失败排查。可以在聊天中显式调用（如“使用 task-verification 技能检查这次任务的结果”或 `@task-verification`），也可以由意图路由自动提示。
 
-内置 `android-app-download` 技能覆盖官方来源搜索、APK 变体选择、文件校验和会话交付。Planner 的提示词包含当前任务技能快照中最多 20 条 ID 和 description，便于在规划时判断相关性。遇到应用下载任务时会按提示读取此技能，目录中未列出的技能仍可用 `listSkills` 搜索。
+内置 `android-app-download` 技能覆盖官方来源搜索、APK 变体选择、文件校验和会话交付。各 Agent 在构建系统提示词时会结合当前用户输入/任务描述、Agent 类型与权限快照执行确定性意图匹配：
 
-Chat、Planner、DeviceAction、PRoot Linux 和 Research Agent 在有任务上下文时获得两个工具：
+- **显式调用（`EXPLICIT`）**：当用户以 `@skill-id`、`/skill-id`、`$skill-id`、“使用 `<id>` 技能”或完整技能 ID 明确点名技能时，运行态自动从当前任务的固定快照预加载 `SKILL.md` 到 `<activated_skill>` 区块，并在执行证据中记录 `activationMode = "AUTO_EXPLICIT"`。
+- **意图推荐（`HIGH` / `MEDIUM`）**：基于 `triggers`、`negative_triggers`、`tags`、`description` 的中英双语（中文 2-gram + 英文词元）匹配与 `agents` 亲和度，向提示词注入轻量级 `recommended_skills` 元数据（含置信度、命中原因及可选的 `missingPrivileges` 提示），不直接塞入正文；模型按需调用 `readSkill` 加载时在证据中记录 `activationMode = "RECOMMENDED"`。
+- **按需目录与手动读取（`MANUAL`）**：Planner 仍额外携带最多 20 条技能摘要目录（`skill_catalog`）；所有支持技能的 Agent 均可随时通过 `listSkills` / `readSkill` 手动检索和读取。
+
+Chat、Planner、DeviceAction、PRoot Linux、Research 和 BrowserUse Agent 在有任务上下文时获得两个工具：
 
 | 工具 | 用途 |
 | --- | --- |
-| `listSkills(query)` | 按 ID、名称或描述检索，仅返回技能元数据 |
+| `listSkills(query)` | 按 ID、名称、描述、触发词或标签检索，仅返回技能元数据 |
 | `readSkill(skillId, filePath)` | 读取固定版本的 `SKILL.md` 或支持文件 |
 
-技能加载由模型按需要选择，不保证每次任务都加载内置技能。读取技能不会授予 Android 权限，不绕过既有工具授权和安全策略，也不会自动执行技能包中的脚本。
+读取或自动预加载技能不会授予 Android 权限，不绕过既有工具授权和安全策略，也不会自动执行技能包中的脚本。
 
 P1 没有新增技能管理页面或导入工具。内置包由应用安装；额外技能可通过受信任的应用侧 `SkillRepository.install` 接口安装，模型没有写入接口。
 
@@ -27,14 +31,15 @@ P1 没有新增技能管理页面或导入工具。内置包由应用安装；�
 
 | 文件 | 职责 |
 | --- | --- |
-| `learning/TaskEvidence.kt` | 执行状态、验证状态、工具调用、输入与技能使用数据 |
+| `learning/TaskEvidence.kt` | 执行状态、验证状态、工具调用、输入与技能使用数据（含 `activationMode`） |
 | `learning/TaskEvidenceRepository.kt` | 独立 JSON 证据仓库、并发更新、进程中断恢复 |
 | `learning/TaskExecutionContext.kt` | 协程上下文、父子任务、工具证据及任务固定技能快照 |
 | `learning/LearningRuntime.kt` | 应用级初始化、内置技能安装和仓储组合 |
+| `skill/SkillModels.kt` | 技能描述符、结构化 frontmatter 解析与 Agent 类型归一化 |
 | `skill/SkillRepository.kt` | 完整技能包哈希、不可变版本和活动索引 |
-| `skill/SkillResolver.kt` | 确定性的名称与描述检索 |
+| `skill/SkillResolver.kt` | 确定性中英双语检索、意图路由与负向触发抑制 |
 | `skill/SkillToolSet.kt` | 只读技能工具 |
-| `skill/SkillAgentIntegration.kt` | 为 Agent 注册技能工具和使用说明 |
+| `skill/SkillAgentIntegration.kt` | 为 6 类 Agent 注册技能工具与两阶段意图激活提示词 |
 
 ## 执行事实
 
@@ -79,7 +84,7 @@ P1 技能包以 `Map<String, String>` 表示，支持 UTF-8 文本：
 - 支持 `references/`、`templates/`、`scripts/`、`assets/` 下的文本文件。
 - 不允许绝对路径、上级路径、反斜杠或非法路径分段。
 - 最多 64 个文件，单文件最多 128 KiB，完整包最多 512 KiB。
-- frontmatter 必须有单行 `name` 和 `description`，并有非空正文。当前不是完整 YAML 解析器，不支持多行描述。
+- frontmatter 必须有单行 `name` 和 `description`，并有非空正文；同时支持可选的意图路由字段：`triggers`、`negative_triggers`、`tags`、`agents`（`CHAT` / `PLANNER` / `DEVICE` / `LINUX` / `RESEARCH` / `BROWSER`）与 `requires`（权限名集合），支持行内数组 `[a, b]` 与多行 `- item` 列表。当前仍不支持多行 `description`。
 - ID 使用小写字母、数字、连字符和下划线，最长 64 字符。
 - 完整包的所有文件共同参与 SHA-256；仅修改参考文件也会产生新版。
 - 安装先持久化完整包，再原子替换活动索引；可通过 `expectedVersion` 拒绝过期写入。

@@ -5,7 +5,9 @@ import ai.koog.agents.core.agent.config.AIAgentConfig
 import ai.koog.agents.core.tools.ToolRegistry
 import ai.koog.agents.core.tools.reflect.tools
 import ai.koog.prompt.dsl.prompt
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import top.aaa000111.maid.display.VirtualDisplayManager
 import top.aaa000111.maid.learning.TaskExecutionContext
@@ -32,7 +34,9 @@ internal class VirtualDisplayAgent(private val display: VirtualDisplayManager) {
         try {
             agent.run(task).trim()
         } finally {
-            agent.close()
+            withContext(NonCancellable) {
+                runCatching { agent.close() }
+            }
         }
     } ?: "Virtual display task timed out."
 }

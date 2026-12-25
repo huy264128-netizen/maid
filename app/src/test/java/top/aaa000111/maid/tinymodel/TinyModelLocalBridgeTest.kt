@@ -20,6 +20,7 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.Socket
 import java.net.URI
 import java.nio.charset.StandardCharsets
 
@@ -345,4 +346,68 @@ class TinyModelLocalBridgeTest {
             }
         }
     }
+
+    private fun rawHttpStatus(port: Int, rawRequest: String): Int {
+        Socket("127.0.0.1", port).use { socket ->
+            socket.soTimeout = 5_000
+            socket.getOutputStream().write(rawRequest.toByteArray(StandardCharsets.UTF_8))
+            socket.getOutputStream().flush()
+            val statusLine = socket.getInputStream().bufferedReader(StandardCharsets.UTF_8).readLine().orEmpty()
+            return statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: -1
+        }
+    }
+
+    @Test
+    fun bridgeRejectsForgedHostCrossSiteHeadersAndEnforcesOptionalBearerToken() {
+        val model = createTestTinyModel()
+        val bridge = TinyModelLocalBridge(
+            tinyModelProvider = { model },
+            expectedBearerToken = "secret-bridge-token",
+        ).ensureStarted()
+
+        try {
+            // 1. 伪造非环回 Host 头（DNS Rebinding 防护） -> 403
+            val forgedHostCode = rawHttpStatus(
+                bridge.port,
+                "GET /health HTTP/1.1\r\nHost: evil.attacker.example:${bridge.port}\r\nConnection: close\r\n\r\n",
+            )
+            assertEquals(403, forgedHostCode)
+
+            // 2. 携带浏览器跨站 Origin / Sec-Fetch-Site 头 -> 403
+            val crossOriginCode = rawHttpStatus(
+                bridge.port,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:${bridge.port}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+            )
+            assertEquals(403, crossOriginCode)
+
+            val crossSiteFetchCode = rawHttpStatus(
+                bridge.port,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:${bridge.port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n",
+            )
+            assertEquals(403, crossSiteFetchCode)
+
+            // 3. 启用 expectedBearerToken 时未带或错误 Authorization -> 401；正确 Bearer -> 200
+            val missingAuthCode = rawHttpStatus(
+                bridge.port,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:${bridge.port}\r\nConnection: close\r\n\r\n",
+            )
+            assertEquals(401, missingAuthCode)
+
+            val wrongAuthCode = rawHttpStatus(
+                bridge.port,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:${bridge.port}\r\nAuthorization: Bearer wrong-token\r\nConnection: close\r\n\r\n",
+            )
+            assertEquals(401, wrongAuthCode)
+
+            val validAuthCode = rawHttpStatus(
+                bridge.port,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:${bridge.port}\r\nAuthorization: Bearer secret-bridge-token\r\nConnection: close\r\n\r\n",
+            )
+            assertEquals(200, validAuthCode)
+        } finally {
+            bridge.close()
+            model.close()
+        }
+    }
 }
+

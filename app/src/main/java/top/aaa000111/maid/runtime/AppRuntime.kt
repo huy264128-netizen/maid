@@ -10,16 +10,20 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
+import top.aaa000111.maid.asr.Asr
 import top.aaa000111.maid.learning.LearningRuntime
 import top.aaa000111.maid.agent.ChatModelBinding
 import top.aaa000111.maid.memory.MaidMemoryManager
 import top.aaa000111.maid.security.SecureKeyStorage
 import top.aaa000111.maid.provider.ChatGptAuthRepository
+import top.aaa000111.maid.provider.CustomProviderProfile
 import top.aaa000111.maid.provider.LlmKeyRepository
 import top.aaa000111.maid.provider.LlmProvider
 import top.aaa000111.maid.provider.LlmProviderRegistry
@@ -43,6 +47,7 @@ import top.aaa000111.maid.chat.ChatSession
 import top.aaa000111.maid.chat.ChatSessionRepository
 import top.aaa000111.maid.proot.ProotVtfxTerminalManager
 import top.aaa000111.maid.proot.TermuxProotRuntime
+import top.aaa000111.maid.rag.ChatRagManager
 import top.aaa000111.maid.search.KtorSearchHttpClient
 import top.aaa000111.maid.search.ProotSearXngManager
 import top.aaa000111.maid.search.SearchConfigRepository
@@ -54,7 +59,6 @@ import top.aaa000111.maid.tinymodel.TinyModelConfig
 import top.aaa000111.maid.tinymodel.TinyModelConfigRepository
 import top.aaa000111.maid.tinymodel.TinyModelFileStore
 import top.aaa000111.maid.tinymodel.TinyModelLocalBridge
-import top.aaa000111.maid.tinymodel.TinyModelSelection
 import java.io.File
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
@@ -173,6 +177,9 @@ object AppRuntime {
     @Volatile
     private var providerAvailabilityObserverJob: Job? = null
 
+    @Volatile
+    private var customProfileAvailabilityObserverJob: Job? = null
+
     private val cachedRoleExecutors = ConcurrentHashMap<ModelRole, CachedRoleExecutor>()
     private val directRoleExecutors = ConcurrentHashMap<ModelRole, PromptExecutor>()
 
@@ -201,25 +208,30 @@ object AppRuntime {
     }
 
     private fun setDirectRoleExecutor(role: ModelRole, executor: PromptExecutor?) {
-        cachedRoleExecutors.remove(role)
+        val removed = cachedRoleExecutors.remove(role)
         if (executor == null) {
             directRoleExecutors.remove(role)
         } else {
             directRoleExecutors[role] = executor
         }
+        closeCachedExecutorIfUnreferenced(removed?.executor)
     }
 
     internal fun cacheRoleExecutor(role: ModelRole, entry: CachedRoleExecutor) {
         directRoleExecutors.remove(role)
-        cachedRoleExecutors[role] = entry
+        val previous = cachedRoleExecutors.put(role, entry)
+        if (previous != null && previous.executor !== entry.executor) {
+            closeCachedExecutorIfUnreferenced(previous.executor)
+        }
     }
 
     internal fun getCachedRoleExecutor(role: ModelRole): CachedRoleExecutor? =
         cachedRoleExecutors[role]
 
     fun invalidateExecutorForRole(role: ModelRole) {
-        cachedRoleExecutors.remove(role)
+        val removed = cachedRoleExecutors.remove(role)
         directRoleExecutors.remove(role)
+        closeCachedExecutorIfUnreferenced(removed?.executor)
     }
 
     /**
@@ -229,20 +241,37 @@ object AppRuntime {
         provider: LlmProvider,
         customProviderId: String? = null,
     ) {
+        val normalizedCustomTarget = customProviderId?.trim()?.takeIf { it.isNotEmpty() }
+        val evicted = mutableListOf<PromptExecutor>()
         val iterator = cachedRoleExecutors.entries.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next().value
             val providerMatched = entry.provider == provider
-            val customMatched = customProviderId == null || entry.customProviderId == customProviderId
+            val entryCustomId = entry.customProviderId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: if (entry.provider == LlmProvider.CUSTOM) CustomProviderProfile.DEFAULT_ID else null
+            val customMatched = normalizedCustomTarget == null || entryCustomId == normalizedCustomTarget
             if (providerMatched && customMatched) {
                 iterator.remove()
+                evicted += entry.executor
             }
         }
+        evicted.distinct().forEach(::closeCachedExecutorIfUnreferenced)
     }
 
     fun clearAllCachedExecutors() {
+        val evicted = cachedRoleExecutors.values.map { it.executor }.distinct()
         cachedRoleExecutors.clear()
         directRoleExecutors.clear()
+        evicted.forEach(::closeCachedExecutorIfUnreferenced)
+    }
+
+    private fun closeCachedExecutorIfUnreferenced(executor: PromptExecutor?) {
+        if (executor == null) return
+        val stillCached = cachedRoleExecutors.values.any { it.executor === executor }
+        val stillDirect = directRoleExecutors.values.any { it === executor }
+        if (!stillCached && !stillDirect) {
+            runCatching { (executor as? AutoCloseable)?.close() }
+        }
     }
 
     @Volatile
@@ -287,12 +316,15 @@ object AppRuntime {
     private var sharedSearchHttpClient: SearchHttpClient? = null
 
     @Volatile
+    private var sharedPublicPageHttpClient: SearchHttpClient? = null
+
+    @Volatile
     private var sharedSearchEngineRouter: SearchEngineRouter? = null
 
     @Volatile
     private var sharedWebPageFetcher: WebPageFetcher? = null
 
-    /** 获取或懒创建应用共享的 Ktor 搜索与网页抓取 HTTP 客户端。 */
+    /** 获取或懒创建应用共享的 Ktor 搜索 HTTP 客户端（保留本地 SearXNG 回环访问能力）。 */
     fun getOrCreateSearchHttpClient(): SearchHttpClient {
         sharedSearchHttpClient?.let { return it }
         return synchronized(this) {
@@ -302,7 +334,17 @@ object AppRuntime {
         }
     }
 
-    /** 获取或懒创建应用共享的多引擎搜索路由器（默认含 DuckDuckGo / Brave / Bing / CN Bing / Wikipedia）。 */
+    /** 获取或懒创建面向公网网页抓取的受限 HTTP 客户端（连接期 DNS 公网校验 + 手动逐跳重定向）。 */
+    private fun getOrCreatePublicPageHttpClient(): SearchHttpClient {
+        sharedPublicPageHttpClient?.let { return it }
+        return synchronized(this) {
+            sharedPublicPageHttpClient ?: KtorSearchHttpClient.createPublicPageClient().also {
+                sharedPublicPageHttpClient = it
+            }
+        }
+    }
+
+    /** 获取或懒创建应用共享的多引擎搜索路由器（含 SearXNG / arXiv / GitHub / Hacker News / Wikipedia）。 */
     fun getOrCreateSearchEngineRouter(): SearchEngineRouter {
         sharedSearchEngineRouter?.let { return it }
         return synchronized(this) {
@@ -320,7 +362,7 @@ object AppRuntime {
         sharedWebPageFetcher?.let { return it }
         return synchronized(this) {
             sharedWebPageFetcher ?: WebPageFetcher(
-                httpClient = getOrCreateSearchHttpClient(),
+                httpClient = getOrCreatePublicPageHttpClient(),
                 context = appContext,
             ).also {
                 sharedWebPageFetcher = it
@@ -418,13 +460,34 @@ object AppRuntime {
         return appContext?.let { top.aaa000111.maid.androidtool.AlarmClockToolSet(it) }
     }
 
-    /** 刷新已持久化的搜索配置缓存，并清空所有搜索引擎的可用性探测缓存。 */
+    /** 为本轮对话读取位置上下文，不要求应用级定位监听器。 */
+    suspend fun getCurrentLocationInfo(): String {
+        val context = appContext ?: return ""
+        return top.aaa000111.maid.location.LocationContext.getCurrentLocationInfo(context)
+    }
+
+    /** 刷新搜索配置缓存，并清空所有搜索引擎的可用性探测缓存。 */
     suspend fun syncSearchConfig() {
         if (!initialized) return
         if (SearchConfigRepository.isReady) {
             SearchConfigRepository.getConfig()
         }
         invalidateSearchAvailabilityCache()
+    }
+
+    /** 启动时准备默认搜索服务；安装失败保留错误状态，下次进程启动时重试。 */
+    suspend fun prepareSearchAtStartup() {
+        if (!initialized) return
+        val config = SearchConfigRepository.getConfig()
+        invalidateSearchAvailabilityCache()
+        try {
+            if (!ProotSearXngManager.isInstalledQuick()) {
+                if (ProotSearXngManager.install(config.safeLocalProotPort).isFailure) return
+            }
+            ProotSearXngManager.start(config.safeLocalProotPort)
+        } finally {
+            invalidateSearchAvailabilityCache()
+        }
     }
 
     /** 清空共享搜索路由器的全部可用性缓存（例如修改 SearXNG 实例地址或切换网络代理后）。 */
@@ -452,6 +515,7 @@ object AppRuntime {
             VisionToolSet.init(appCtx)
             DeviceActionAgent.init(appCtx)
             ChatSessionRepository.init(appCtx)
+            ChatRagManager.init(appCtx)
             LearningRuntime.init(appCtx)
             MaidLangNativeRegistry.init(appCtx)
             ChatBackgroundRuntime.init(appCtx)
@@ -459,15 +523,8 @@ object AppRuntime {
             ProotSearXngManager.init(appCtx)
             ProotLinuxAgentLifecycleManager.init(appCtx)
 
-            val discoveredOptions = runCatching {
-                TinyModelFileStore(appCtx).discoverAvailableModels()
-            }.getOrDefault(emptyList())
-            val initialConfig = TinyModelConfigRepository.resolveEffectiveConfig(
-                selection = TinyModelSelection(),
-                availableOptions = discoveredOptions,
-            )
             tinyModel?.close()
-            tinyModel = TinyModel(appCtx, initialConfig)
+            tinyModel = TinyModel(appCtx, TinyModelConfig())
 
             currentBuildInfo = AppBuildInfo.fromContext(appCtx)
             customShizukuStatus = null
@@ -477,15 +534,47 @@ object AppRuntime {
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private fun startProviderAvailabilityObserverLocked() {
         providerAvailabilityObserverJob?.cancel()
+        customProfileAvailabilityObserverJob?.cancel()
         providerAvailabilityObserverJob = runtimeScope.launch {
             LlmProviderRegistry.observeAllAvailability().collect { statuses ->
                 statuses.forEach { (provider, availability) ->
                     if (!availability.isReady) {
-                        invalidateExecutorsForProvider(provider)
+                        if (provider == LlmProvider.CUSTOM) {
+                            invalidateExecutorsForProvider(
+                                provider = LlmProvider.CUSTOM,
+                                customProviderId = CustomProviderProfile.DEFAULT_ID,
+                            )
+                        } else {
+                            invalidateExecutorsForProvider(provider)
+                        }
                     }
                 }
+            }
+        }
+        if (ModelConfigRepository.isReady) {
+            customProfileAvailabilityObserverJob = runtimeScope.launch {
+                ModelConfigRepository.observeCustomProfiles()
+                    .flatMapLatest { profiles ->
+                        LlmKeyRepository.observeCustomProfileApiKeys(profiles)
+                    }
+                    .collect { profileKeys ->
+                        val activeProfileIds = profileKeys.keys
+                        cachedRoleExecutors.values
+                            .filter { it.provider == LlmProvider.CUSTOM }
+                            .map { it.customProviderId?.trim()?.takeIf(String::isNotEmpty) ?: CustomProviderProfile.DEFAULT_ID }
+                            .distinct()
+                            .forEach { cachedProfileId ->
+                                if (cachedProfileId !in activeProfileIds || profileKeys[cachedProfileId].isNullOrBlank()) {
+                                    invalidateExecutorsForProvider(
+                                        provider = LlmProvider.CUSTOM,
+                                        customProviderId = cachedProfileId,
+                                    )
+                                }
+                            }
+                    }
             }
         }
     }
@@ -505,6 +594,8 @@ object AppRuntime {
             _preferredProvider.value = LlmProvider.OPENAI
             providerAvailabilityObserverJob?.cancel()
             providerAvailabilityObserverJob = null
+            customProfileAvailabilityObserverJob?.cancel()
+            customProfileAvailabilityObserverJob = null
             clearAllCachedExecutors()
             this.tinyModel?.close()
             this.tinyModel = tinyModel
@@ -517,7 +608,8 @@ object AppRuntime {
             DeviceActionAgent.resetForTest()
             ProotLinuxAgentLifecycleManager.resetForTest()
             ChatSessionRepository.resetForTest()
-                ChatBackgroundRuntime.resetForTest()
+            ChatRagManager.resetForTest()
+            ChatBackgroundRuntime.resetForTest()
             LearningRuntime.resetForTest()
             sharedMaidLangTaskStore = null
             sharedAlarmScheduler = null
@@ -536,14 +628,18 @@ object AppRuntime {
             sharedScheduledTaskExecutor = null
             providerAvailabilityObserverJob?.cancel()
             providerAvailabilityObserverJob = null
+            customProfileAvailabilityObserverJob?.cancel()
+            customProfileAvailabilityObserverJob = null
             clearAllCachedExecutors()
             tinyModel?.close()
             tinyModel = null
             runCatching { sharedTinyModelLocalBridge?.close() }
             sharedTinyModelLocalBridge = null
+            Asr.release()
             ProotSearXngManager.stopImmediate()
             releaseSearchRuntimeLocked()
             SearchConfigRepository.resetForTest()
+            ModelSafetyRepository.setSafetyConfigForTest(null)
             _preferredProvider.value = LlmProvider.OPENAI
             customShizukuStatus = null
             customStoredKeysFlow = null
@@ -552,7 +648,8 @@ object AppRuntime {
             DeviceActionAgent.resetForTest()
             ProotLinuxAgentLifecycleManager.resetForTest()
             ChatSessionRepository.resetForTest()
-                ChatBackgroundRuntime.resetForTest()
+            ChatRagManager.resetForTest()
+            ChatBackgroundRuntime.resetForTest()
             LearningRuntime.resetForTest()
             ChatGptAuthRepository.resetForTest()
             LlmProviderRegistry.resetForTest()
@@ -724,14 +821,21 @@ object AppRuntime {
         sharedWebPageFetcher = null
         sharedSearchHttpClient?.close()
         sharedSearchHttpClient = null
+        sharedPublicPageHttpClient?.close()
+        sharedPublicPageHttpClient = null
     }
 
     fun release() {
         providerAvailabilityObserverJob?.cancel()
         providerAvailabilityObserverJob = null
+        customProfileAvailabilityObserverJob?.cancel()
+        customProfileAvailabilityObserverJob = null
         clearAllCachedExecutors()
         tinyModel?.close()
         tinyModel = null
+        runCatching { sharedTinyModelLocalBridge?.close() }
+        sharedTinyModelLocalBridge = null
+        Asr.release()
         ProotSearXngManager.stopImmediate()
         synchronized(this) {
             releaseSearchRuntimeLocked()
@@ -739,6 +843,7 @@ object AppRuntime {
         ProotLinuxAgentLifecycleManager.default.disconnectDedicatedTerminal()
         ProotVtfxTerminalManager.release()
         TermuxProotRuntime.disconnectPersistentConnection()
+        ChatRagManager.close()
         ShizukuManager.release()
     }
 }

@@ -2,6 +2,9 @@ package top.aaa000111.maid.androidtool
 
 import ai.koog.agents.core.tools.annotations.LLMDescription
 import ai.koog.agents.core.tools.annotations.Tool
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import top.aaa000111.maid.settings.ModelSafetyRepository
 import top.aaa000111.maid.shizuku.ShizukuManager
 
 /**
@@ -27,12 +30,33 @@ class ShellToolSet : AndroidToolSet() {
         @LLMDescription("Command timeout in milliseconds (default 15000).") timeoutMs: Long = 15_000L,
         @LLMDescription("Prefer su (root) when available instead of Shizuku (default false).") preferRoot: Boolean = false,
     ): String {
+        val safetyConfig = ModelSafetyRepository.getSafetyConfigOrDefault()
+        val argsJson = buildJsonObject {
+            put("command", JsonPrimitive(command))
+            put("preferRoot", JsonPrimitive(preferRoot))
+        }.toString()
+        safetyConfig.evaluateToolCall("executeShell", argsJson)?.let { blockedReason ->
+            return blockedReason
+        }
+
         val safeTimeout = timeoutMs.coerceIn(500L, 120_000L)
-        val useRootFirst = preferRoot && PrivilegeBackend.isRootAvailable()
+        val rootAllowed = safetyConfig.allowRootOperations
+        val shizukuReady = PrivilegeBackend.isShizukuReady()
+        val shizukuIsRoot = shizukuReady && PrivilegeBackend.isRootShizukuReady()
+
+        val useRootFirst = preferRoot && rootAllowed && PrivilegeBackend.isRootAvailable()
         val backend = when {
             useRootFirst -> "root"
-            PrivilegeBackend.isShizukuReady() -> "shizuku"
-            PrivilegeBackend.isRootAvailable() -> "root"
+            shizukuReady && (!shizukuIsRoot || rootAllowed) -> "shizuku"
+            rootAllowed && PrivilegeBackend.isRootAvailable() -> "root"
+            shizukuIsRoot -> {
+                return "Blocked by Model Safety Policy (${safetyConfig.safetyLevel.name}): " +
+                    "Shizuku is currently running as UID 0 (Root), and Root operations are disabled in Settings -> 模型安全性."
+            }
+            PrivilegeBackend.isRootAvailable() -> {
+                return "Blocked by Model Safety Policy (${safetyConfig.safetyLevel.name}): " +
+                    "Shizuku is unavailable and Root fallback is disabled in Settings -> 模型安全性."
+            }
             else -> return "No available privilege (Shizuku / Root) to execute shell command"
         }
 

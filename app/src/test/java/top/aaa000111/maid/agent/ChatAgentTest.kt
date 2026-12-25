@@ -148,6 +148,32 @@ class ChatAgentTest {
     }
 
     @Test
+    fun chat_autoPreloadsExplicitlyInvokedSkillAndRecordsAutoExplicitEvidence() = runBlocking {
+        val skills = SkillRepository(tempFolder.root.toPath().resolve("skills-explicit"))
+        val version = skills.install(mapOf(
+            "SKILL.md" to "---\nname: example\ndescription: Example verification procedure\n---\nEXPLICIT_PRELOADED_BODY",
+        ))
+        val evidence = TaskEvidenceRepository(tempFolder.root.toPath().resolve("evidence-explicit"))
+        val recorder = TaskRecorder(evidence, skills)
+        val executor = RecordingPromptExecutor { _, _ ->
+            listOf(Message.Assistant("verified", ResponseMetaInfo.Empty))
+        }
+        val agent = ChatAgent(promptExecutor = executor, model = testModel, enableMemory = false)
+        val session = ChatSession(title = "explicit-skills")
+        val result = recorder.run(session.id) {
+            agent.chat("使用 example 技能检查这次结果", session = session)
+        }
+        assertEquals("verified", result)
+        val systemText = executor.capturedPrompts.first().messages.joinToString("\n") { it.content }
+        assertTrue(systemText.contains("<activated_skill id=\"example\""))
+        assertTrue(systemText.contains("EXPLICIT_PRELOADED_BODY"))
+        val recordedSkill = evidence.list().single().skills.single()
+        assertEquals("example", recordedSkill.skillId)
+        assertEquals(version.versionHash, recordedSkill.versionHash)
+        assertEquals("AUTO_EXPLICIT", recordedSkill.activationMode)
+    }
+
+    @Test
     fun chat_loadsPreSavedMemoryFactsIntoPromptViaKoogAgentMemory() = runBlocking {
         val fakeExecutor = RecordingPromptExecutor { prompt, _ ->
             val lastUser = prompt.messages.lastOrNull { it is Message.User }?.content.orEmpty()

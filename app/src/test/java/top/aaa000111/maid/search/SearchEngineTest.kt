@@ -210,32 +210,48 @@ class SearchEngineTest {
     }
 
     @Test
-    fun defaultRouter_excludesBaidu_andCoversAllFiveCategories() {
-        val router = SearchEngineRouter.createDefault(
+    fun defaultRouterOnlyRegistersSearxngAndStructuredApis() {
+        SearchEngineRouter.createDefault(
             httpClient = FakeHttpClient { url, _ -> HttpFetchResponse(200, url, "") },
             ownsHttpClient = false,
             filter = RuleOnlySearchResultFilter,
-        )
-        val ids = router.engines.map { it.id }
-        assertFalse("Default engines must not include Baidu", ids.any { it.contains("baidu", ignoreCase = true) })
-        assertEquals(11, router.engines.size)
+        ).use { router ->
+            assertEquals(
+                listOf("searxng", ArxivSearchEngine.ENGINE_ID, GitHubSearchEngine.ENGINE_ID, HackerNewsSearchEngine.ENGINE_ID),
+                router.engines.map { it.id },
+            )
+            assertEquals(listOf("searxng"), router.enginesIn(SearchEngineCategory.GENERAL_WEB).map { it.id })
+            for (retired in listOf("duckduckgo", "brave", "bing", "cn_bing", "qwant_lite", "mojeek", "wikipedia")) {
+                assertEquals(null, router.findEngine(retired))
+            }
+        }
+    }
 
-        assertEquals(
-            listOf(
-                SearXngSearchEngine.ENGINE_ID,
-                DuckDuckGoSearchEngine.ENGINE_ID,
-                BraveSearchEngine.ENGINE_ID,
-                BingSearchEngine.GLOBAL_ENGINE_ID,
-                BingSearchEngine.CN_ENGINE_ID,
-                QwantLiteSearchEngine.ENGINE_ID,
-                MojeekSearchEngine.ENGINE_ID,
-            ),
-            router.enginesIn(SearchEngineCategory.GENERAL_WEB).map { it.id },
-        )
-        assertEquals(listOf(ArxivSearchEngine.ENGINE_ID), router.enginesIn(SearchEngineCategory.ACADEMIC).map { it.id })
-        assertEquals(listOf(GitHubSearchEngine.ENGINE_ID), router.enginesIn(SearchEngineCategory.DEVELOPER).map { it.id })
-        assertEquals(listOf(HackerNewsSearchEngine.ENGINE_ID), router.enginesIn(SearchEngineCategory.TECH_COMMUNITY).map { it.id })
-        assertEquals(listOf(WikipediaSearchEngine.ENGINE_ID), router.enginesIn(SearchEngineCategory.ENCYCLOPEDIA).map { it.id })
+    @Test
+    fun encyclopediaUsesSearxngWithWikipediaSiteRestriction() = runBlocking {
+        val http = FakeHttpClient { url, _ ->
+            HttpFetchResponse(
+                200, url,
+                """{"results":[{"title":"Quantum computing","url":"https://en.wikipedia.org/wiki/Quantum_computing","content":"Quantum computing reference"}]}""",
+                contentType = "application/json",
+            )
+        }
+        SearchEngineRouter.createDefault(
+            httpClient = http,
+            ownsHttpClient = false,
+            filter = RuleOnlySearchResultFilter,
+            searxngBaseUrlProvider = { "https://search.example.org" },
+        ).use { router ->
+            val tools = top.aaa000111.maid.agent.ResearchInternalToolSet(router, WebPageFetcher(http))
+            tools.searchEncyclopedia("量子计算", useTinyModelFilter = false)
+            tools.searchEncyclopedia("量子计算", language = "en", useTinyModelFilter = false)
+            val requests = http.requestedUrls.filter { it.contains("/search?") }
+                .map { java.net.URLDecoder.decode(it, "UTF-8") }
+            assertEquals(2, requests.size)
+            assertTrue(requests[0].contains("site:zh.wikipedia.org"))
+            assertTrue(requests[1].contains("site:en.wikipedia.org"))
+            assertEquals(listOf("https://en.wikipedia.org/wiki/Quantum_computing"), tools.snapshotSources())
+        }
     }
 
     @Test
@@ -626,8 +642,12 @@ class SearchEngineTest {
 
     @Test
     fun searxngConfigModes_andProotLocalLazyAutoStart_workAsExpected() = runBlocking {
-        // 1. 默认 DISABLED 零开销
-        val disabledCfg = SearchSettingsConfig()
+        // 1. 默认使用本机模式并自动启动，仍允许用户显式关闭。
+        val defaults = SearchSettingsConfig()
+        assertEquals(SearxngMode.PROOT_LOCAL, defaults.searxngMode)
+        assertTrue(defaults.autoStartLocalProot)
+        assertEquals("http://127.0.0.1:8888", defaults.effectiveSearxngBaseUrl)
+        val disabledCfg = SearchSettingsConfig(searxngMode = SearxngMode.DISABLED)
         assertEquals(SearxngMode.DISABLED, disabledCfg.searxngMode)
         assertEquals(null, disabledCfg.effectiveSearxngBaseUrl)
         assertFalse(disabledCfg.preferJsonFormat)
@@ -723,5 +743,88 @@ class SearchEngineTest {
         assertTrue(launchCmd.contains("waitress-serve"))
         assertTrue(launchCmd.contains("--host=127.0.0.1"))
         assertTrue(launchCmd.contains("--port=9091"))
+
+        val installCmd = ProotSearXngManager.buildInstallCommand(port = 9091, secretKey = "test-secret")
+        assertTrue(installCmd.contains("apt-get update"))
+        assertTrue(installCmd.contains("python3-venv"))
+        assertTrue(installCmd.contains("libssl-dev"))
+        assertTrue(installCmd.contains("pybind11"))
+        assertTrue(installCmd.contains("git clone --depth 1"))
+        assertTrue(installCmd.contains("--use-pep517 --no-build-isolation -e ."))
+        assertTrue(installCmd.contains("pip\" check"))
+        val settingsBody = installCmd.substringAfter("settings.yml\"\n")
+            .substringBefore("MAID_SEARXNG_EOF\n")
+        assertEquals(ProotSearXngManager.buildSettingsYaml(9091, "test-secret"), settingsBody)
+        assertTrue(installCmd.lines().contains("MAID_SEARXNG_EOF"))
+    }
+
+    @Test
+    fun publicUrlGuardAndWebPageFetcher_blockPrivateLiteralsAndUnsafeRedirectHops() = runBlocking {
+        // 1. PublicUrlGuard 静态语法与非公网地址拦截
+        assertTrue(PublicUrlGuard.isDisallowedHostSyntax("http://127.0.0.1:8080/api"))
+        assertTrue(PublicUrlGuard.isDisallowedHostSyntax("http://100.64.0.1/meta")) // CGNAT 100.64.0.0/10
+        assertTrue(PublicUrlGuard.isDisallowedHostSyntax("http://[::ffff:127.0.0.1]/"))
+        assertTrue(PublicUrlGuard.isDisallowedHostSyntax("http://[fc00::1]/"))
+        assertTrue(PublicUrlGuard.isDisallowedHostSyntax("http://[fe80::1]/"))
+        assertTrue(PublicUrlGuard.isDisallowedHostSyntax("http://2130706433/")) // 十进制整数 IP
+        assertTrue(PublicUrlGuard.isDisallowedHostSyntax("http://0x7f000001/")) // 十六进制 IP
+        assertTrue(PublicUrlGuard.isDisallowedHostSyntax("http://user:pass@example.com/"))
+        assertTrue(PublicUrlGuard.isDisallowedHostSyntax("https://metadata.google.internal/"))
+        assertTrue(PublicUrlGuard.isDisallowedHostSyntax("http://router.home.arpa/"))
+
+        assertFalse(PublicUrlGuard.isDisallowedHostSyntax("https://93.184.216.34/index.html"))
+        assertFalse(PublicUrlGuard.isDisallowedHostSyntax("https://[2606:2800:220:1:248:1893:25c8:1946]/"))
+        assertFalse(PublicUrlGuard.isDisallowedHostSyntax("https://ktor.io/docs/welcome.html"))
+
+        // 2. WebPageFetcher 手动跟随安全公网 302 重定向，但拦截跳往私网/环回的 302 SSRF 重定向
+        val redirectClient = FakeHttpClient { url, _ ->
+            when (url) {
+                "https://public.example.org/safe-jump" -> HttpFetchResponse(
+                    statusCode = 302,
+                    finalUrl = url,
+                    body = "",
+                    headers = mapOf("Location" to "/article"),
+                )
+                "https://public.example.org/article" -> HttpFetchResponse(
+                    statusCode = 200,
+                    finalUrl = url,
+                    body = "<html><head><title>Safe Redirected</title></head><body><main><p>Redirected content OK.</p></main></body></html>",
+                    contentType = "text/html",
+                )
+                "https://public.example.org/ssrf-loopback" -> HttpFetchResponse(
+                    statusCode = 302,
+                    finalUrl = url,
+                    body = "",
+                    headers = mapOf("Location" to "http://127.0.0.1:9091/admin"),
+                )
+                "https://public.example.org/ssrf-cgnat" -> HttpFetchResponse(
+                    statusCode = 301,
+                    finalUrl = url,
+                    body = "",
+                    headers = mapOf("Location" to "http://100.64.0.10/internal"),
+                )
+                else -> HttpFetchResponse(404, url, "not found")
+            }
+        }
+        val fetcher = WebPageFetcher(httpClient = redirectClient)
+
+        val safePage = fetcher.fetch("https://public.example.org/safe-jump")
+        assertEquals(200, safePage.statusCode)
+        assertEquals("https://public.example.org/article", safePage.finalUrl)
+        assertTrue(safePage.content.contains("Redirected content OK."))
+
+        val blockedLoopback = runCatching {
+            fetcher.fetch("https://public.example.org/ssrf-loopback")
+        }.exceptionOrNull()
+        assertTrue("Expected redirect block, got $blockedLoopback", blockedLoopback is IllegalArgumentException)
+        assertFalse(redirectClient.requestedUrls.contains("http://127.0.0.1:9091/admin"))
+
+        val blockedCgnat = runCatching {
+            fetcher.fetch("https://public.example.org/ssrf-cgnat")
+        }.exceptionOrNull()
+        assertTrue("Expected redirect block, got $blockedCgnat", blockedCgnat is IllegalArgumentException)
+        assertFalse(redirectClient.requestedUrls.contains("http://100.64.0.10/internal"))
     }
 }
+
+

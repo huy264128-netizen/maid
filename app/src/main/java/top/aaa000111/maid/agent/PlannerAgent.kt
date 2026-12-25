@@ -22,6 +22,7 @@ import ai.koog.prompt.llm.LLModel
 import ai.koog.prompt.message.Attachment
 import ai.koog.prompt.message.Message
 import ai.koog.prompt.params.LLMParams
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.androidtool.ToolsetPermissionCatalog
@@ -129,22 +130,31 @@ class PlannerAgent(
                 },
             )
         }
-        if (deviceActionAgent != null) {
+        val deviceManager = deviceActionAgent?.let {
+            DeviceActionAgentManager(it)
+        }
+        if (deviceManager != null) {
             effectiveToolRegistry = mergeTools(
                 base = effectiveToolRegistry,
-                extra = DeviceActionAgentManager(deviceActionAgent).asToolRegistry(),
+                extra = deviceManager.asToolRegistry(),
             )
         }
-        if (prootLinuxLifecycleManager != null) {
+        val linuxManager = prootLinuxLifecycleManager?.let {
+            ProotLinuxAgentManager(it, activeSession)
+        }
+        if (linuxManager != null) {
             effectiveToolRegistry = mergeTools(
                 base = effectiveToolRegistry,
-                extra = ProotLinuxAgentManager(prootLinuxLifecycleManager, activeSession).asToolRegistry(),
+                extra = linuxManager.asToolRegistry(),
             )
         }
-        if (researchAgent != null) {
+        val researchManager = researchAgent?.let {
+            ResearchAgentManager(it)
+        }
+        if (researchManager != null) {
             effectiveToolRegistry = mergeTools(
                 base = effectiveToolRegistry,
-                extra = ResearchAgentManager(researchAgent).asToolRegistry(),
+                extra = researchManager.asToolRegistry(),
             )
         }
         if (virtualDisplays != null) {
@@ -153,7 +163,8 @@ class PlannerAgent(
         if (imageGen != null) {
             effectiveToolRegistry = mergeTools(effectiveToolRegistry, imageGen.asToolRegistry())
         }
-        AppRuntime.createBrowserUseAgentManager()?.let { browserManager ->
+        val browserManager = AppRuntime.createBrowserUseAgentManager()
+        if (browserManager != null) {
             effectiveToolRegistry = mergeTools(effectiveToolRegistry, browserManager.asToolRegistry())
         }
         AppRuntime.createScheduledTaskToolSet()?.let { scheduledToolSet ->
@@ -221,7 +232,12 @@ class PlannerAgent(
         val resolvedMaxCheckpoints = resolveMaxCheckpoints(maxCheckpoints)
 
         val effectiveSystemPrompt = buildEffectiveSystemPrompt(
-            baseSystemPrompt = systemPrompt + taskSkillGuidance(includeCatalog = true),
+            baseSystemPrompt = systemPrompt + taskSkillGuidance(
+                intentQuery = promptText,
+                agentType = "PLANNER",
+                availablePrivileges = currentPrivileges.mapTo(HashSet()) { it.name },
+                includeCatalog = true,
+            ),
             hasDeviceActionTool = deviceActionAgent != null,
             hasProotLinuxTool = prootLinuxLifecycleManager != null,
             allowProotLlmApiKeyAccess = allowProotLlmApiKeyAccess,
@@ -271,7 +287,13 @@ class PlannerAgent(
                 agent.run(formattedPrompt)
             }
         } finally {
-            runCatching { agent.close() }
+            withContext(NonCancellable) {
+                deviceManager?.cancelTasks()
+                linuxManager?.cancelTasks()
+                researchManager?.cancelTasks()
+                browserManager?.cancelTasks()
+                runCatching { agent.close() }
+            }
         }
 
         return controlToolSet.currentOutcome()

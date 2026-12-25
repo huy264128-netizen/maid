@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -54,17 +55,33 @@ class ChatGptApiException(
  * - 完整支持工具调用（`function_call` / `function_call_output`）与多模态图片（`input_image`）；
  * - 遇到 HTTP 401 时触发一次串行刷新令牌并自动重试。
  */
-class ChatGptResponsesPromptExecutor(
-    private val accessTokenProvider: suspend (forceRefresh: Boolean) -> String = { forceRefresh ->
-        ChatGptAuthRepository.getValidAccessToken(forceRefresh)
-    },
-    private val onSessionInvalidated: suspend (reason: String) -> Unit = { reason ->
-        ChatGptAuthRepository.invalidateSession(reason)
-    },
-    private val httpClient: HttpClient = ProviderHttpClient.sharedStreamingHttpClient,
-    private val responsesUrl: String = DEFAULT_RESPONSES_URL,
-    private val onReasoningSummaryDelta: ((String) -> Unit)? = null,
+class ChatGptResponsesPromptExecutor private constructor(
+    private val accessTokenProvider: suspend (forceRefresh: Boolean) -> String,
+    private val onSessionInvalidated: suspend (reason: String) -> Unit,
+    private val httpClient: HttpClient,
+    private val responsesUrl: String,
+    private val onReasoningSummaryDelta: ((String) -> Unit)?,
+    private val requireTerminal: Boolean,
 ) : PromptExecutor {
+    constructor(
+        accessTokenProvider: suspend (forceRefresh: Boolean) -> String = { forceRefresh ->
+            ChatGptAuthRepository.getValidAccessToken(forceRefresh)
+        },
+        onSessionInvalidated: suspend (reason: String) -> Unit = { reason ->
+            ChatGptAuthRepository.invalidateSession(reason)
+        },
+        httpClient: HttpClient = ProviderHttpClient.sharedStreamingHttpClient,
+        responsesUrl: String = DEFAULT_RESPONSES_URL,
+        onReasoningSummaryDelta: ((String) -> Unit)? = null,
+    ) : this(accessTokenProvider, onSessionInvalidated, httpClient, responsesUrl, onReasoningSummaryDelta, false)
+
+    /** Share transport and account handling, never a turn's callback or incomplete-stream policy. */
+    internal fun forConversation(summary: (String) -> Unit) = ChatGptResponsesPromptExecutor(
+        accessTokenProvider, onSessionInvalidated, httpClient, responsesUrl, summary, requireTerminal = true,
+    )
+
+    private fun incompleteStream(): Nothing =
+        throw ChatGptApiException("Incomplete response", errorCode = "incomplete_stream")
 
     override suspend fun execute(
         prompt: Prompt,
@@ -87,6 +104,8 @@ class ChatGptResponsesPromptExecutor(
             }
         }
 
+        // Scalar consumers (e.g. the existing memory extractor) must not parse partial text.
+        if (requireTerminal && finishReason !in setOf("stop", "tool_calls")) incompleteStream()
         val responses = mutableListOf<Message.Response>()
         val assistantText = textBuilder.toString()
         if (assistantText.isNotEmpty() || toolCalls.isEmpty()) {
@@ -162,15 +181,17 @@ class ChatGptResponsesPromptExecutor(
                     dataLines.clear()
                     val eventName = currentEvent
                     currentEvent = null
+                    if (payload == "[DONE]" && requireTerminal) incompleteStream()
                     if (payload.isEmpty() || payload == "[DONE]") return
 
                     val frames = handleSseEvent(eventName, payload, state)
                     for (frame in frames) {
+                        if (requireTerminal && frame is StreamFrame.Append) state.visibleText.append(frame.text)
                         emit(frame)
                     }
                 }
 
-                while (true) {
+                while (!requireTerminal || state.finishReason == null) {
                     val line = channel.readUTF8Line() ?: break
                     when {
                         line.isEmpty() -> dispatchEvent()
@@ -184,6 +205,10 @@ class ChatGptResponsesPromptExecutor(
                     }
                 }
                 dispatchEvent()
+
+                if (requireTerminal && (state.finishReason == null || state.pendingCallsByItemId.isNotEmpty())) {
+                    incompleteStream()
+                }
 
                 // 兜底输出尚未发送的挂起函数调用（若服务端未发送 output_item.done / response.completed）
                 state.flushPendingToolCalls().forEach { callFrame ->
@@ -227,6 +252,8 @@ class ChatGptResponsesPromptExecutor(
         var metaInfo: ResponseMetaInfo = ResponseMetaInfo.Empty
         val pendingCallsByItemId = LinkedHashMap<String, PendingFunctionCall>()
         val emittedToolCallIds = LinkedHashSet<String>()
+        val visibleText = StringBuilder()
+        val completedCalls = mutableMapOf<String, Pair<String, String>>()
 
         fun flushPendingToolCalls(): List<StreamFrame.ToolCall> {
             val frames = mutableListOf<StreamFrame.ToolCall>()
@@ -251,7 +278,7 @@ class ChatGptResponsesPromptExecutor(
         state: SseAccumulator,
     ): List<StreamFrame> {
         val dataObj = runCatching { json.parseToJsonElement(rawData).jsonObject }.getOrNull()
-            ?: return emptyList()
+            ?: if (requireTerminal) incompleteStream() else return emptyList()
         val eventType = dataObj["type"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
             ?: eventHeader.orEmpty()
         val frames = mutableListOf<StreamFrame>()
@@ -336,12 +363,21 @@ class ChatGptResponsesPromptExecutor(
 
             "response.completed", "response.incomplete" -> {
                 val responseObj = dataObj["response"] as? JsonObject
+                if (requireTerminal && eventType == "response.completed") {
+                    val status = responseObj?.get("status")?.jsonPrimitive?.contentOrNull
+                    if (responseObj == null || (status != null && status != "completed") ||
+                        responseObj["error"]?.let { it !is JsonNull } == true
+                    ) incompleteStream()
+                    responseObj["output"]?.let { output ->
+                        validateCompletedOutput(output as? JsonArray ?: incompleteStream(), state, frames)
+                    }
+                }
                 if (responseObj != null) {
                     extractUsageMetaInfo(responseObj)?.let { state.metaInfo = it }
                     val outputArray = responseObj["output"] as? JsonArray
                     outputArray?.forEach { elem ->
                         val item = elem as? JsonObject ?: return@forEach
-                        collectCompletedOutputItem(item, state, frames)
+                        collectCompletedOutputItem(item, state, frames, fromResponse = true)
                     }
                 }
                 state.finishReason = when {
@@ -349,6 +385,11 @@ class ChatGptResponsesPromptExecutor(
                     state.emittedToolCallIds.isNotEmpty() -> "tool_calls"
                     else -> "stop"
                 }
+            }
+
+            "response.cancelled", "response.canceled" -> if (requireTerminal) {
+                state.pendingCallsByItemId.clear()
+                state.finishReason = "cancelled"
             }
 
             "response.failed", "error" -> {
@@ -371,25 +412,77 @@ class ChatGptResponsesPromptExecutor(
         return frames
     }
 
+    /** A terminal payload may repeat prior items, but may not silently replace their content. */
+    private fun validateCompletedOutput(
+        output: JsonArray,
+        state: SseAccumulator,
+        frames: MutableList<StreamFrame>,
+    ) {
+        val ids = mutableSetOf<String>()
+        val text = StringBuilder()
+        var hasMessage = false
+        for (element in output) {
+            val item = element as? JsonObject ?: incompleteStream()
+            when (item["type"]?.jsonPrimitive?.contentOrNull) {
+                "message" -> {
+                    hasMessage = true
+                    text.append(messageText(item))
+                }
+                "function_call" -> {
+                    val id = item["call_id"]?.jsonPrimitive?.contentOrNull ?: incompleteStream()
+                    if (!ids.add(id)) incompleteStream()
+                }
+            }
+        }
+        if (state.emittedToolCallIds.any { it !in ids }) incompleteStream()
+        if (hasMessage && state.receivedTextDelta && !state.visibleText.contentEquals(text)) incompleteStream()
+        if (!state.receivedTextDelta && text.isNotEmpty()) {
+            state.receivedTextDelta = true
+            frames += StreamFrame.Append(text.toString())
+        }
+    }
+
+    private fun messageText(item: JsonObject): String = buildString {
+        val parts = item["content"] as? JsonArray ?: return@buildString
+        for (part in parts) {
+            val obj = part as? JsonObject ?: continue
+            val type = obj["type"]?.jsonPrimitive?.contentOrNull
+            if (type == "output_text" || type == "text") {
+                obj["text"]?.jsonPrimitive?.contentOrNull?.let { append(it) }
+            }
+        }
+    }
+
     private fun collectCompletedOutputItem(
         item: JsonObject,
         state: SseAccumulator,
         frames: MutableList<StreamFrame>,
+        fromResponse: Boolean = false,
     ) {
+        val status = (item["status"] as? JsonPrimitive)?.contentOrNull
+        if (requireTerminal && status != null && status != "completed") incompleteStream()
         when (item["type"]?.jsonPrimitive?.contentOrNull) {
             "function_call" -> {
                 val itemId = item["id"]?.jsonPrimitive?.contentOrNull
+                val itemCallId = item["call_id"]?.jsonPrimitive?.contentOrNull
                 val tracked = itemId?.let { state.pendingCallsByItemId.remove(it) }
-                val callId = item["call_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                    ?: tracked?.callId?.takeIf { it.isNotBlank() }
-                    ?: itemId?.takeIf { it.isNotBlank() }
+                    ?: if (requireTerminal) itemCallId?.let { state.pendingCallsByItemId.remove(it) } else null
+                val providerId = itemCallId?.takeIf { it.isNotBlank() } ?: tracked?.callId?.takeIf { it.isNotBlank() }
+                if (requireTerminal && (providerId == null || (tracked?.callId != null && tracked.callId != providerId))) {
+                    incompleteStream()
+                }
+                val callId = providerId ?: itemId?.takeIf { it.isNotBlank() }
                     ?: "call_${state.emittedToolCallIds.size + 1}"
                 val name = item["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                     ?: tracked?.name?.takeIf { it.isNotBlank() }
-                    ?: return
+                    ?: if (requireTerminal) incompleteStream() else return
                 val args = item["arguments"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                     ?: tracked?.arguments?.toString()?.takeIf { it.isNotBlank() }
-                    ?: "{}"
+                    ?: if (requireTerminal) incompleteStream() else "{}"
+                if (requireTerminal) {
+                    val previous = state.completedCalls.putIfAbsent(callId, name to args)
+                    if (previous != null && (!fromResponse || previous != (name to args))) incompleteStream()
+                }
                 if (state.emittedToolCallIds.add(callId)) {
                     frames += StreamFrame.ToolCall(id = callId, name = name, content = args)
                 }
@@ -397,16 +490,7 @@ class ChatGptResponsesPromptExecutor(
 
             "message" -> {
                 if (!state.receivedTextDelta) {
-                    val contentParts = item["content"] as? JsonArray ?: return
-                    val combined = buildString {
-                        for (part in contentParts) {
-                            val obj = part as? JsonObject ?: continue
-                            val partType = obj["type"]?.jsonPrimitive?.contentOrNull
-                            if (partType == "output_text" || partType == "text") {
-                                obj["text"]?.jsonPrimitive?.contentOrNull?.let { append(it) }
-                            }
-                        }
-                    }
+                    val combined = messageText(item)
                     if (combined.isNotEmpty()) {
                         state.receivedTextDelta = true
                         frames += StreamFrame.Append(text = combined)
