@@ -3,7 +3,7 @@ package top.aaa000111.maid.agent.loop.persistence
 /**
  * 单个会话的历史投影。只在事件间取值，列表不应引用仍在修改的运行时集合。
  * [status] 为 RUNNING 表示保存时本轮尚未结束，恢复得到的副本只会是 IDLE 或 INTERRUPTED。
- * 不保存 Job、工具参数、审批、回调或可被再次消费的异步任务句柄。
+ * 不保存 Job、工具参数、审批、回调；[readyTasks] 保存可由 wait/yield 领取的已完成/中断异步结果。
  */
 data class AgentSessionSnapshot(
     val sessionId: String,
@@ -12,6 +12,11 @@ data class AgentSessionSnapshot(
     val tasks: List<SnapshotTask> = emptyList(),
     val attachmentIds: List<String> = emptyList(),
     val status: SnapshotRunStatus = SnapshotRunStatus.IDLE,
+    val readyTasks: List<SnapshotReadyTask> = emptyList(),
+    val resumePending: Boolean = false,
+    val toolRounds: Int = 0,
+    val maxToolRounds: Int? = null,
+    val canRetry: Boolean = false,
 )
 
 enum class SnapshotRunStatus { IDLE, RUNNING, INTERRUPTED }
@@ -43,6 +48,16 @@ data class SnapshotTask(
     val taskId: String,
     val call: SnapshotCall,
     val status: SnapshotTaskStatus,
+)
+
+/** 按完成顺序保存的未消费异步结果（含保存时运行中转为 interrupted 的结果），供恢复后由 wait/yield 领取。 */
+data class SnapshotReadyTask(
+    val sessionId: String,
+    val taskId: String,
+    val call: SnapshotCall,
+    val resultText: String,
+    val isError: Boolean = false,
+    val interrupted: Boolean = false,
 )
 
 enum class SnapshotTaskStatus { QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED, INTERRUPTED }

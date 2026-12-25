@@ -4,8 +4,12 @@ import ai.koog.agents.core.tools.ToolDescriptor
 import ai.koog.prompt.dsl.Prompt
 import ai.koog.prompt.llm.LLModel
 import ai.koog.prompt.message.Message
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import top.aaa000111.maid.agent.loop.core.TaskControlTools
 import top.aaa000111.maid.provider.LlmModelCatalog
 
 /** 一次请求的工作副本。所有范围都使用原始下标，删除消息不会移动其他范围。 */
@@ -104,11 +108,32 @@ internal class ChatContextBudget(
         }
     }
 
-    /** 短结果优先保留原文，其余结果均分空间。仅替换内容，ID、工具名和元数据保持原样。 */
+    /**
+     * 先保留异步任务控制结果（wait/yield/monitor/started）中的 task_id/status 元数据头，
+     * 再按短结果优先、其余均分的策略压缩普通工具结果。仅替换正文，ID、工具名和元数据保持原样。
+     */
     private fun shortenResults() {
         if (total <= limit) return
-        val candidates = messages.indices.filter {
-            messages[it] is Message.Tool.Result && bodies[it] > markerTokens
+
+        // Step 1: Compress task-control results while preserving task_id / status headers.
+        for (index in messages.indices) {
+            if (total <= limit) return
+            val original = messages[index] as? Message.Tool.Result ?: continue
+            val summarized = summarizeTaskResult(original) ?: continue
+            val newBody = ChatTokenEstimate.text(summarized)
+            if (newBody < bodies[index]) {
+                messages[index] = original.copy(content = summarized)
+                total -= bodies[index] - newBody
+                bodies[index] = newBody
+                shortenedResults++
+            }
+        }
+        if (total <= limit) return
+
+        // Step 2: Fair-share remaining space across ordinary tool results (excluding preserved task headers).
+        val candidates = messages.indices.filter { index ->
+            val msg = messages[index] as? Message.Tool.Result ?: return@filter false
+            bodies[index] > markerTokens && !isProtectedTaskAck(msg)
         }.sortedBy { bodies[it] }
         val minimum = total - candidates.sumOf { bodies[it] - markerTokens }
         if (minimum > limit) throw ChatContextOverflowException(limit, minimum)
@@ -132,6 +157,66 @@ internal class ChatContextBudget(
     private companion object {
         const val MARKER = """{"truncated":true}"""
         val markerTokens = ChatTokenEstimate.text(MARKER)
+
+        /** Protect compact async `{"status":"started","task_id":"...","tool":"..."}` acks from truncation. */
+        fun isProtectedTaskAck(result: Message.Tool.Result): Boolean {
+            val content = result.content.trim()
+            if (content.length > 512 || !content.startsWith('{') || !content.endsWith('}')) return false
+            val obj = runCatching { Json.parseToJsonElement(content) as? JsonObject }.getOrNull() ?: return false
+            val status = (obj["status"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            val taskId = (obj["task_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            val tool = (obj["tool"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            return status == "started" && !taskId.isNullOrBlank() && !tool.isNullOrBlank()
+        }
+
+        /**
+         * If [result] is a `monitor`, `wait`, or `yield` tool result carrying structured task headers,
+         * drop heavy payloads while keeping every `task_id` / `status` / `tool` / `call_id` header intact
+         * with `"truncated": true`. Returns null for non-task-control results.
+         */
+        fun summarizeTaskResult(result: Message.Tool.Result): String? {
+            if (!TaskControlTools.isReserved(result.tool)) return null
+            val content = result.content
+            if (result.tool == TaskControlTools.MONITOR) {
+                val obj = runCatching { Json.parseToJsonElement(content) as? JsonObject }.getOrNull() ?: return null
+                if ("progress" !in obj) return null
+                val summarized = buildJsonObject {
+                    for ((k, v) in obj) {
+                        if (k == "progress") {
+                            put("progress", buildJsonObject { put("truncated", true) })
+                        } else {
+                            put(k, v)
+                        }
+                    }
+                }.toString()
+                return summarized.takeIf { it.length < content.length }
+            }
+
+            // wait / yield format: each task begins with a single-line JSON header containing task_id & status
+            val headers = mutableListOf<JsonObject>()
+            for (line in content.lineSequence()) {
+                if (!line.startsWith('{') || !line.endsWith('}') || "\"task_id\"" !in line) continue
+                val obj = runCatching { Json.parseToJsonElement(line) as? JsonObject }.getOrNull() ?: continue
+                val taskId = (obj["task_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                val status = (obj["status"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                if (!taskId.isNullOrBlank() && !status.isNullOrBlank()) {
+                    headers.add(
+                        buildJsonObject {
+                            for ((k, v) in obj) {
+                                when (k) {
+                                    "content_count", "attachment_count" -> put(k, 0)
+                                    else -> put(k, v)
+                                }
+                            }
+                            put("truncated", true)
+                        },
+                    )
+                }
+            }
+            if (headers.isEmpty()) return null
+            val summary = headers.joinToString("\n") { it.toString() }
+            return summary.takeIf { it.length < content.length }
+        }
 
         /** 只截断结果正文。外部数据即使形似指令或任务元数据，也只能出现在 preview 值中。 */
         fun excerpt(text: String, allowance: Long): String {

@@ -89,7 +89,7 @@ class AgentLoopTest {
         for (provider in fixtures) {
             val loop = AgentLoop(provider, AuthorizedToolExecutor { throw AssertionError("unexpected tool") }, 1)
             assertTrue(loop.run(input) is AgentOutcome.Failed)
-            assertEquals(AgentSnapshot(), loop.snapshot.value)
+            assertEquals(AgentSnapshot(canRetry = true), loop.snapshot.value)
         }
     }
 
@@ -166,11 +166,14 @@ class AgentLoopTest {
         assertEquals("", waiting.preview)
         release.complete(Unit)
         val round = checkNotNull(waiting.round)
-        assertEquals(AgentOutcome.Completed(round.copy(roundId = 2), "answer"), task.await())
+        val completed = task.await() as AgentOutcome.Completed
+        assertEquals(round.copy(roundId = 2), completed.round)
+        assertEquals("answer", completed.text)
         assertEquals(2, requests.size)
         assertTrue(requests.first().exchanges.isEmpty())
         assertEquals(input, requests.last().input)
         val exchange = requests.last().exchanges.single()
+        assertEquals(listOf(exchange), completed.exchanges)
         assertEquals(round, exchange.round)
         assertEquals(listOf(first, second), exchange.output.toolCalls)
         assertEquals(listOf(ToolResult("a", "one"), ToolResult("b", untrusted)), exchange.results)

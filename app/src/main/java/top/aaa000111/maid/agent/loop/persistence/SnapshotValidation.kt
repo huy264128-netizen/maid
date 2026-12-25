@@ -33,6 +33,8 @@ private fun SnapshotModelOptions.validate() {
 /** 写入与恢复共用同一套归属校验。工具结果只能关联到之前同一轮、同名的调用。 */
 internal fun AgentSessionSnapshot.forRestore(expectedSessionId: String): AgentSessionSnapshot {
     require(sessionId.isIdentifier() && sessionId == expectedSessionId)
+    require(toolRounds >= 0)
+    require(maxToolRounds == null || (maxToolRounds >= 0 && toolRounds <= maxToolRounds))
     model?.validate()
     val messageIds = mutableSetOf<String>()
     val calls = mutableMapOf<CallKey, String>()
@@ -82,9 +84,20 @@ internal fun AgentSessionSnapshot.forRestore(expectedSessionId: String): AgentSe
             else -> task
         }
     }
+
+    val readyTaskIds = mutableSetOf<String>()
+    val savedReadyTasks = readyTasks.map { ready ->
+        require(ready.sessionId == sessionId)
+        require(ready.taskId.isIdentifier() && readyTaskIds.add(ready.taskId))
+        ready.call.key()
+        require(!ready.interrupted || ready.isError)
+        ready
+    }
+
     return copy(
         messages = savedMessages,
         tasks = savedTasks,
+        readyTasks = savedReadyTasks,
         attachmentIds = attachmentIds.checkedAttachmentIds(),
         status = if (interrupted) SnapshotRunStatus.INTERRUPTED else SnapshotRunStatus.IDLE,
     )

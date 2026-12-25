@@ -177,5 +177,33 @@ class AgentSnapshotCodecTest {
         assertThrows(IllegalArgumentException::class.java) { AgentSnapshotCodec.encode(owner, mismatched) }
     }
 
+    @Test
+    fun readyTasksResumePendingToolRoundsAndCanRetryRoundTripBackwardCompatibly() {
+        val call = SnapshotCall(9, 1, "call_bg", "subagent_run")
+        val extended = session.copy(
+            readyTasks = listOf(
+                SnapshotReadyTask(owner, "task-1", call, """{"status":"completed","text":"ok"}""", isError = false, interrupted = false),
+                SnapshotReadyTask(owner, "task-2", call.copy(callId = "call_bg2"), "Background task interrupted", isError = true, interrupted = true),
+            ),
+            resumePending = true,
+            toolRounds = 3,
+            maxToolRounds = 64,
+            canRetry = true,
+        )
+        val json = AgentSnapshotCodec.encode(owner, extended)
+        val restored = requireNotNull(AgentSnapshotCodec.restore(owner, json))
+        assertEquals(extended, restored)
+
+        // Non-error interrupted readyTask must be rejected
+        val invalidReady = extended.copy(
+            readyTasks = listOf(SnapshotReadyTask(owner, "task-bad", call, "ok", isError = false, interrupted = true)),
+        )
+        assertThrows(IllegalArgumentException::class.java) { AgentSnapshotCodec.encode(owner, invalidReady) }
+
+        // toolRounds > maxToolRounds must be rejected
+        val invalidBudget = extended.copy(toolRounds = 10, maxToolRounds = 5)
+        assertThrows(IllegalArgumentException::class.java) { AgentSnapshotCodec.encode(owner, invalidBudget) }
+    }
+
     private fun JsonObject.with(key: String, value: JsonElement) = JsonObject(this + (key to value))
 }

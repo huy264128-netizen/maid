@@ -1,5 +1,6 @@
 package top.aaa000111.maid.agent.loop.provider
 
+import ai.koog.agents.core.tools.ToolDescriptor
 import ai.koog.prompt.llm.LLMProvider
 import ai.koog.prompt.message.Message
 import ai.koog.prompt.message.ResponseMetaInfo
@@ -62,6 +63,7 @@ class KoogModelProvider(
         suspend fun collectResponse(summaries: SummaryCallback) {
             val binding = bindingForRequest(summaries::accept)
             val executor = binding.executor.forConversationRequest(summaries::accept)
+            val activeTools = input.effectiveTools(request)
             val prompt = ChatContextBuilder.build(input, request, binding.model).prompt
             currentCoroutineContext().ensureActive()
 
@@ -81,8 +83,8 @@ class KoogModelProvider(
                 }
             }
 
-            if (!binding.canStream()) {
-                val messages = executor.execute(prompt, binding.model, input.tools)
+            if (!binding.canStream(activeTools)) {
+                val messages = executor.execute(prompt, binding.model, activeTools)
                 currentCoroutineContext().ensureActive()
                 var reason: String? = null
                 for (message in messages) {
@@ -98,7 +100,7 @@ class KoogModelProvider(
                 return
             }
 
-            executor.executeStreaming(prompt, binding.model, input.tools).firstOrNull { frame ->
+            executor.executeStreaming(prompt, binding.model, activeTools).firstOrNull { frame ->
                 currentCoroutineContext().ensureActive()
                 when (frame) {
                     is StreamFrame.Append -> append(frame.text)
@@ -137,17 +139,28 @@ class KoogModelProvider(
             // The first terminal frame wins even if the transport fails while releasing its resources.
             if (terminal == null) {
                 terminal = when (e) {
-                    is TimeoutCancellationException -> ModelEvent.Failed(round, ModelProviderException(Kind.Timeout))
+                    is TimeoutCancellationException -> ModelEvent.Failed(
+                        round,
+                        ModelProviderException(Kind.Timeout),
+                        retryable = true,
+                    )
                     is CancellationException -> ModelEvent.Cancelled(round)
-                    else -> ModelEvent.Failed(round, ModelProviderException(e.providerFailureKind()))
+                    else -> {
+                        val kind = e.providerFailureKind()
+                        ModelEvent.Failed(
+                            round,
+                            ModelProviderException(kind),
+                            retryable = kind.isTransient,
+                        )
+                    }
                 }
             }
         }
-        send(terminal ?: ModelEvent.Failed(round, ModelProviderException(Kind.IncompleteStream)))
+        send(terminal ?: ModelEvent.Failed(round, ModelProviderException(Kind.IncompleteStream), retryable = false))
     }
 
     /** Choose once, before transport. Retrying after a partial stream could repeat a paid request. */
-    private fun ChatModelBinding.canStream(): Boolean {
+    private fun ChatModelBinding.canStream(activeTools: List<ToolDescriptor>): Boolean {
         if (!input.options.streaming) return false
         if (provider == LlmProvider.CHATGPT) return true
         // Ktor wraps SSE bodies. Maid's current request plugin can only promote the role's
@@ -155,7 +168,7 @@ class KoogModelProvider(
         if (executor is ReasoningPromptExecutor) return false
         // The pinned Koog Google streaming client builds its request with an empty tool list.
         val google = provider == LlmProvider.GEMINI || model.provider == LLMProvider.Google
-        return !google || input.tools.isEmpty()
+        return !google || activeTools.isEmpty()
     }
 
     private class SummaryCallback(

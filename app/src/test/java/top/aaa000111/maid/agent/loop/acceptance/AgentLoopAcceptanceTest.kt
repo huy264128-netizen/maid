@@ -128,7 +128,10 @@ class AgentLoopAcceptanceTest {
                 assertEquals(1, requests.size)
                 releaseFirst.complete(Unit)
                 val round = checkNotNull(pending.round)
-                assertEquals(AgentOutcome.Completed(round.copy(roundId = 2), "done"), outcome.await())
+                val completed = outcome.await() as AgentOutcome.Completed
+                assertEquals(round.copy(roundId = 2), completed.round)
+                assertEquals("done", completed.text)
+                assertEquals(1, completed.exchanges.size)
                 assertEquals(AgentSnapshot(), loop.snapshot.value)
             }
 
@@ -169,7 +172,7 @@ class AgentLoopAcceptanceTest {
                     assertEquals(ModelProviderException.Kind.InvalidResponse, cause.kind)
                 }
                 assertEquals(1, requests.size)
-                assertEquals(AgentSnapshot(), loop.snapshot.value)
+                assertEquals(AgentPhase.Idle, loop.snapshot.value.phase)
             }
         }
     }
@@ -194,7 +197,7 @@ class AgentLoopAcceptanceTest {
             val failure = loop.run(input) as AgentOutcome.Failed
             val cause = failure.cause as ModelProviderException
             assertEquals(ModelProviderException.Kind.IncompleteStream, cause.kind)
-            assertEquals(AgentSnapshot(), loop.snapshot.value)
+            assertEquals(AgentSnapshot(canRetry = true), loop.snapshot.value)
             val outcome = loop.run(input.copy(text = "new")) as AgentOutcome.Completed
             assertEquals("complete", outcome.text)
             assertEquals(2, requests.size)

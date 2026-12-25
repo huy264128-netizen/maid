@@ -2,11 +2,17 @@ package top.aaa000111.maid.agent.loop.context
 
 import ai.koog.prompt.message.Message
 import top.aaa000111.maid.agent.DirectImageReadToolSet
+import top.aaa000111.maid.agent.loop.provider.ModelInput
 
-/** readImage 的多模态回传也用 User 角色，不能把真实用户的问题划入上一轮。 */
-private fun List<Message>.isImageFeedback(index: Int): Boolean =
-    (getOrNull(index - 1) as? Message.Tool.Result)?.tool == DirectImageReadToolSet.TOOL_NAME &&
-        (getOrNull(index) as? Message.User)?.attachments?.isNotEmpty() == true
+/** readImage 或多模态工具结果的直接图片回传也用 User 角色，不能把真实用户的问题划入上一轮。 */
+private fun List<Message>.isImageFeedback(index: Int): Boolean {
+    val prev = getOrNull(index - 1) as? Message.Tool.Result ?: return false
+    val curr = getOrNull(index) as? Message.User ?: return false
+    if (curr.attachments.isEmpty()) return false
+    return prev.tool == DirectImageReadToolSet.TOOL_NAME ||
+        curr.content.startsWith(ModelInput.TOOL_IMAGE_FEEDBACK_PREFIX) ||
+        curr.content.startsWith("[readImage ")
+}
 
 internal fun List<Message>.lastUserInputIndex(): Int {
     var latest = -1
