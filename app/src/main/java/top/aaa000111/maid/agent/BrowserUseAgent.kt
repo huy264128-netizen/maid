@@ -16,6 +16,7 @@ import top.aaa000111.maid.browser.HeadlessBrowser
 import top.aaa000111.maid.learning.TaskExecutionContext
 import top.aaa000111.maid.prompt.PromptResources
 import top.aaa000111.maid.provider.ModelRole
+import top.aaa000111.maid.runtime.AppRuntime
 import top.aaa000111.maid.skill.taskSkillGuidance
 import top.aaa000111.maid.skill.withTaskSkills
 
@@ -25,12 +26,22 @@ internal class BrowserUseAgent(private val context: Context) {
         return withTimeoutOrNull(180_000L) {
             coroutineScope {
                 val binding = ChatAgent.resolveDefaultModelBinding(
-                    listOf(ModelRole.COMPLEX_PLANNING, ModelRole.FAST_CHEAP),
+                    listOf(ModelRole.MAIN),
                 )
                 currentCoroutineContext()[TaskExecutionContext]?.recordModel(binding.model.id, binding.provider?.id)
+                val directImageToolSet = if (AppRuntime.isMainModelSameAsVisionModel()) {
+                    DirectImageReadToolSet()
+                } else {
+                    null
+                }
                 val browser = HeadlessBrowser.open(context)
                 try {
-                    val browserTools = BrowserUseToolSet(browser, this, context.cacheDir)
+                    val browserTools = BrowserUseToolSet(
+                        browser = browser,
+                        scope = this,
+                        cacheDir = context.cacheDir,
+                        directImageToolSet = directImageToolSet,
+                    )
                     try {
                         val initialTab = browser.openTab(startUrl.trim().ifEmpty { null })
                         val systemPrompt = PromptResources.read("browser/system.md") + taskSkillGuidance(
@@ -45,6 +56,7 @@ internal class BrowserUseAgent(private val context: Context) {
                                 maxAgentIterations = 40,
                             ),
                             strategy = ResearchAgent.createStrategy(
+                                directImageToolSet = directImageToolSet,
                                 agentScopeLabel = "网页操作",
                                 strategyName = "browser_use",
                             ),

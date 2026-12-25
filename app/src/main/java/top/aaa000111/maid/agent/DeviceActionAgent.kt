@@ -38,9 +38,9 @@ import top.aaa000111.maid.chat.ToolCallDisplayFormatter
 import top.aaa000111.maid.chat.currentChatSession
 import top.aaa000111.maid.chat.nodeExecuteToolWithStatus
 import top.aaa000111.maid.provider.LlmProvider
-import top.aaa000111.maid.provider.ModelConfigRepository
 import top.aaa000111.maid.provider.ModelRole
 import top.aaa000111.maid.provider.RoleModelSelection
+import top.aaa000111.maid.runtime.AppRuntime
 import top.aaa000111.maid.settings.AgentStepConfig
 import top.aaa000111.maid.settings.AgentStepConfigRepository
 import top.aaa000111.maid.settings.ModelSafetyConfig
@@ -62,9 +62,9 @@ data class DeviceActionResult(
  * Android 设备操作执行 Agent：
  * 1. 默认持有由 [AndroidToolsetDispatcher] 按当前权限动态分发注册的 `androidtool` 工具集；
  * 2. 本身也实现 Koog [ToolSet]，可直接作为单个高层次设备任务工具供其他 Agent 调用；
- * 3. 模型绑定优先使用 [ModelRole.COMPLEX_PLANNING]（不可用时回退至 [ModelRole.FAST_CHEAP]）；
- * 4. 视觉处理与 [ChatAgent] 保持一致：当 `COMPLEX_PLANNING` 与 `COMPLEX_VISION` 为同一模型时
- *    跳过 `VisionToolSet` 并直接向模型传入图片附件，否则挂载绑定 `COMPLEX_VISION` 的 `VisionToolSet`；
+ * 3. 模型绑定使用 [ModelRole.MAIN]；
+ * 4. 视觉处理与 [ChatAgent] 保持一致：当 [ModelRole.MAIN] 与 [ModelRole.VISION] 为同一模型时
+ *    跳过 `VisionToolSet` 并直接向模型传入图片附件，否则挂载绑定 [ModelRole.VISION] 的 `VisionToolSet`；
  * 5. 根据 [ModelSafetyConfig] 过滤并实时拦截敏感操作，不持有对话记忆（由 [ChatAgent] 独占）。
  */
 class DeviceActionAgent(
@@ -341,7 +341,7 @@ class DeviceActionAgent(
         if (directImageInputProvider != null) {
             return directImageInputProvider.invoke()
         }
-        return isComplexPlanningSameAsComplexVision()
+        return AppRuntime.isMainModelSameAsVisionModel()
     }
 
     private suspend fun prepareTaskPromptPayload(
@@ -406,13 +406,11 @@ class DeviceActionAgent(
         const val DEFAULT_TEMPERATURE = 0.2
 
         val DEFAULT_MODEL_ROLES: List<ModelRole> = listOf(
-            ModelRole.COMPLEX_PLANNING,
-            ModelRole.FAST_CHEAP,
+            ModelRole.MAIN,
         )
 
         val DEFAULT_VISION_ROLES: List<ModelRole> = listOf(
-            ModelRole.COMPLEX_VISION,
-            ModelRole.FAST_VISION,
+            ModelRole.VISION,
         )
 
         val defaultVisionToolSet: VisionToolSet = VisionToolSet(
@@ -456,18 +454,8 @@ class DeviceActionAgent(
             return null
         }
 
-        internal suspend fun isComplexPlanningSameAsComplexVision(): Boolean {
-            if (!ModelConfigRepository.isReady) return false
-            val configs = ModelConfigRepository.getAllConfigs()
-            val complexPlanning = configs[ModelRole.COMPLEX_PLANNING]
-            val complexVision = configs[ModelRole.COMPLEX_VISION]
-            if (ChatAgent.isSameModelSelection(complexPlanning, complexVision)) {
-                return true
-            }
-            val effectiveExecution = resolveEffectiveSelection(configs, DEFAULT_MODEL_ROLES)
-            val effectiveVision = resolveEffectiveSelection(configs, DEFAULT_VISION_ROLES)
-            return ChatAgent.isSameModelSelection(effectiveExecution, effectiveVision)
-        }
+        internal suspend fun isMainSameAsVision(): Boolean =
+            AppRuntime.isMainModelSameAsVisionModel()
 
         internal fun filterRegistryBySafety(
             registry: ToolRegistry,

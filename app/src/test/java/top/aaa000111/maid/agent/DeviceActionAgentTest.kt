@@ -393,53 +393,57 @@ class DeviceActionAgentTest {
     }
 
     @Test
-    fun resolveEffectiveSelection_prioritizesComplexRolesAndMatchesSameModels() {
-        val openaiComplex = RoleModelSelection(LlmProvider.OPENAI, "gpt-5")
-        val openaiFast = RoleModelSelection(LlmProvider.OPENAI, "gpt-4o-mini")
+    fun resolveEffectiveSelection_resolvesMainAndVisionRolesAndMatchesSameModels() {
+        val openaiMain = RoleModelSelection(LlmProvider.OPENAI, "gpt-5")
         val geminiVision = RoleModelSelection(LlmProvider.GEMINI, "gemini-2.5-pro")
 
-        val configsWithComplex = mapOf(
-            ModelRole.COMPLEX_PLANNING to openaiComplex,
-            ModelRole.FAST_CHEAP to openaiFast,
-            ModelRole.COMPLEX_VISION to openaiComplex,
-            ModelRole.FAST_VISION to geminiVision,
+        val sameConfigs = mapOf(
+            ModelRole.MAIN to openaiMain,
+            ModelRole.VISION to openaiMain,
         )
         assertEquals(
-            openaiComplex,
+            openaiMain,
             DeviceActionAgent.resolveEffectiveSelection(
-                configs = configsWithComplex,
+                configs = sameConfigs,
                 preferredRoles = DeviceActionAgent.DEFAULT_MODEL_ROLES,
             ),
         )
         assertEquals(
-            openaiComplex,
+            openaiMain,
             DeviceActionAgent.resolveEffectiveSelection(
-                configs = configsWithComplex,
+                configs = sameConfigs,
                 preferredRoles = DeviceActionAgent.DEFAULT_VISION_ROLES,
             ),
         )
         assertTrue(
             ChatAgent.isSameModelSelection(
-                configsWithComplex[ModelRole.COMPLEX_PLANNING],
-                configsWithComplex[ModelRole.COMPLEX_VISION],
+                sameConfigs[ModelRole.MAIN],
+                sameConfigs[ModelRole.VISION],
             ),
         )
 
-        val configsFallbackToFast = mapOf(
-            ModelRole.FAST_CHEAP to openaiFast,
-            ModelRole.FAST_VISION to geminiVision,
+        val separateConfigs = mapOf(
+            ModelRole.MAIN to openaiMain,
+            ModelRole.VISION to geminiVision,
         )
         assertEquals(
-            openaiFast,
+            openaiMain,
             DeviceActionAgent.resolveEffectiveSelection(
-                configs = configsFallbackToFast,
+                configs = separateConfigs,
                 preferredRoles = DeviceActionAgent.DEFAULT_MODEL_ROLES,
+            ),
+        )
+        assertEquals(
+            geminiVision,
+            DeviceActionAgent.resolveEffectiveSelection(
+                configs = separateConfigs,
+                preferredRoles = DeviceActionAgent.DEFAULT_VISION_ROLES,
             ),
         )
         assertFalse(
             ChatAgent.isSameModelSelection(
-                configsFallbackToFast[ModelRole.COMPLEX_PLANNING],
-                configsFallbackToFast[ModelRole.COMPLEX_VISION],
+                separateConfigs[ModelRole.MAIN],
+                separateConfigs[ModelRole.VISION],
             ),
         )
     }

@@ -40,7 +40,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 负责验证对话模型（[ModelRole.FAST_CHEAP]）及 API Key 是否已就绪的前置检查结果。
+ * 负责验证普通模型（[ModelRole.MAIN]）及 API Key 是否已就绪的前置检查结果。
  */
 sealed interface ChatModelAvailability {
     data object Ready : ChatModelAvailability
@@ -508,9 +508,9 @@ internal class DefaultChatModelAvailabilityChecker(
 ) : ChatModelAvailabilityChecker {
     override suspend fun checkAvailability(): ChatModelAvailability {
         val configs = ModelConfigRepository.getAllConfigs()
-        val chatSelection = configs[ModelRole.FAST_CHEAP]?.takeIf { it.isComplete }
+        val chatSelection = configs[ModelRole.MAIN]?.takeIf { it.isComplete }
             ?: return ChatModelAvailability.Unavailable(
-                "尚未配置对话模型（快速廉价应答模型），请先前往设置页面的「模型选择」完成配置。",
+                "尚未配置普通模型，请先前往设置页面的「模型选择」完成配置。",
             )
 
         val provider = chatSelection.provider!!

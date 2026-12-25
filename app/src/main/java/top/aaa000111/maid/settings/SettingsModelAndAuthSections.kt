@@ -75,6 +75,7 @@ import top.aaa000111.maid.provider.ModelReasoningEffort
 import top.aaa000111.maid.provider.ModelRole
 import top.aaa000111.maid.provider.RoleModelSelection
 import top.aaa000111.maid.provider.availableReasoningEfforts
+import top.aaa000111.maid.provider.isSameModelSelection
 import top.aaa000111.maid.tinymodel.TinyModelBackendPreference
 import top.aaa000111.maid.tinymodel.TinyModelOption
 import top.aaa000111.maid.tinymodel.TinyModelSourceType
@@ -1073,6 +1074,37 @@ internal fun ModelSelectionContent(
                         onRefreshProviderModels(provider, selection.normalizedCustomProviderId)
                     }
                 },
+            )
+        }
+
+        val usesDirectMultimodal = isSameModelSelection(
+            uiState.draftModelConfigs[ModelRole.MAIN],
+            uiState.draftModelConfigs[ModelRole.VISION],
+        )
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = if (usesDirectMultimodal) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHigh
+            },
+            contentColor = if (usesDirectMultimodal) {
+                MaterialTheme.colorScheme.onPrimaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = stringResource(
+                    if (usesDirectMultimodal) {
+                        R.string.settings_model_vision_direct_active_hint
+                    } else {
+                        R.string.settings_model_vision_routing_hint
+                    },
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(12.dp),
             )
         }
 

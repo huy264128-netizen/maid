@@ -52,7 +52,7 @@ class AppRuntimeTest {
     }
 
     @Test
-    fun appRuntime_holdsRuntimeInfoAndFourSeparateExecutorVariables() {
+    fun appRuntime_holdsRuntimeInfoAndTwoSeparateExecutorVariables() {
         val buildInfo = AppBuildInfo(
             packageName = "top.aaa000111.maid",
             versionName = "1.0",
@@ -76,27 +76,19 @@ class AppRuntimeTest {
         assertEquals(LlmProvider.OPENAI, AppRuntime.preferredProvider.value)
         assertSame(MaidMemoryManager.memoryProvider, AppRuntime.memoryProvider)
 
-        // 四个执行器变量默认均为 null
-        assertNull(AppRuntime.fastCheapExecutor)
-        assertNull(AppRuntime.complexPlanningExecutor)
-        assertNull(AppRuntime.fastVisionExecutor)
-        assertNull(AppRuntime.complexVisionExecutor)
+        // 两个执行器变量默认均为 null
+        assertNull(AppRuntime.mainExecutor)
+        assertNull(AppRuntime.visionExecutor)
 
         // 外部可分别直接赋值
-        val fastCheap = DummyPromptExecutor()
-        val complexPlanning = DummyPromptExecutor()
-        val fastVision = DummyPromptExecutor()
-        val complexVision = DummyPromptExecutor()
+        val main = DummyPromptExecutor()
+        val vision = DummyPromptExecutor()
 
-        AppRuntime.fastCheapExecutor = fastCheap
-        AppRuntime.complexPlanningExecutor = complexPlanning
-        AppRuntime.fastVisionExecutor = fastVision
-        AppRuntime.complexVisionExecutor = complexVision
+        AppRuntime.mainExecutor = main
+        AppRuntime.visionExecutor = vision
 
-        assertSame(fastCheap, AppRuntime.fastCheapExecutor)
-        assertSame(complexPlanning, AppRuntime.complexPlanningExecutor)
-        assertSame(fastVision, AppRuntime.fastVisionExecutor)
-        assertSame(complexVision, AppRuntime.complexVisionExecutor)
+        assertSame(main, AppRuntime.mainExecutor)
+        assertSame(vision, AppRuntime.visionExecutor)
 
         AppRuntime.setPreferredProvider(LlmProvider.GEMINI)
         assertEquals(LlmProvider.GEMINI, AppRuntime.preferredProvider.value)

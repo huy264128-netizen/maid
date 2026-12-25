@@ -85,7 +85,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val chatModelReadinessFlow = modelGroups
         .map { groups ->
             groups.groups.firstOrNull { it.id == groups.activeId }
-                ?.selections?.get(ModelRole.FAST_CHEAP) ?: RoleModelSelection()
+                ?.selections?.get(ModelRole.MAIN) ?: RoleModelSelection()
         }
         .flatMapLatest { selection ->
             val chatProvider = selection.provider

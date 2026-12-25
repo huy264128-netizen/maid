@@ -96,6 +96,23 @@ class DirectImageReadToolSet(
         return "已加载图片到原生多模态上下文（source=$trimmedRef, mimeType=${attachment.mimeType}, format=${attachment.format}, content=$contentSummary$filePart）。图片将在紧随本工具结果的多模态消息中直接呈现，请直接观察画面并继续完成任务。"
     }
 
+    /** 直接向待注入队列追加已解析的图片载荷（供浏览器/虚拟显示器等同模型多模态直连路径复用）。 */
+    internal fun enqueueDirectImage(
+        sourceRef: String,
+        focus: String = "",
+        attachment: Attachment.Image,
+    ): Boolean = synchronized(pendingLock) {
+        if (pendingImages.size >= maxPendingImagesPerStep) return false
+        pendingImages.addLast(
+            PendingDirectImageInjection(
+                sourceRef = sourceRef,
+                focus = focus.trim(),
+                attachment = attachment,
+            ),
+        )
+        true
+    }
+
     /** 取出并清空当前等待注入的图片列表。 */
     fun drainPendingImages(): List<PendingDirectImageInjection> = synchronized(pendingLock) {
         if (pendingImages.isEmpty()) return emptyList()

@@ -30,6 +30,7 @@ import top.aaa000111.maid.chat.SessionAttachment
 import top.aaa000111.maid.chat.nodeExecuteToolWithStatus
 import top.aaa000111.maid.provider.LlmProvider
 import top.aaa000111.maid.provider.ModelRole
+import top.aaa000111.maid.runtime.AppRuntime
 import top.aaa000111.maid.settings.AgentStepConfig
 import top.aaa000111.maid.settings.AgentStepConfigRepository
 
@@ -57,7 +58,7 @@ data class ProotLinuxExecutionResult(
  * 3. 在系统提示与任务上下文中**建议**以 `~/<session id>/`（即 `/root/<session id>/`）作为工作目录，
  *    但**不强制约束**；不同会话之间没有强制隔离，允许模型根据需要改造 PRoot 容器本身（安装依赖、
  *    修改系统配置、部署脚本与工具等）；
- * 4. 模型绑定优先使用 [ModelRole.COMPLEX_PLANNING]（回退 [ModelRole.FAST_CHEAP]），
+ * 4. 模型绑定使用 [ModelRole.MAIN]，
  *    并通过 [ProotLinuxAgentManager] 作为高层次工具暴露给 [PlannerAgent]。
  */
 class ProotLinuxAgent(
@@ -256,7 +257,7 @@ class ProotLinuxAgent(
         if (directImageInputProvider != null) {
             return directImageInputProvider.invoke()
         }
-        return DeviceActionAgent.isComplexPlanningSameAsComplexVision()
+        return AppRuntime.isMainModelSameAsVisionModel()
     }
 
     private suspend fun prepareTaskPromptPayload(
@@ -341,8 +342,7 @@ class ProotLinuxAgent(
         const val DEFAULT_TEMPERATURE = 0.2
 
         val DEFAULT_MODEL_ROLES: List<ModelRole> = listOf(
-            ModelRole.COMPLEX_PLANNING,
-            ModelRole.FAST_CHEAP,
+            ModelRole.MAIN,
         )
 
         val DEFAULT_SYSTEM_PROMPT: String

@@ -475,8 +475,8 @@ class ProotLinuxAgentTest {
             },
             modelConfigsLoader = {
                 mapOf(
-                    ModelRole.COMPLEX_PLANNING to RoleModelSelection(LlmProvider.DEEPSEEK, "deepseek-reasoner"),
-                    ModelRole.FAST_CHEAP to RoleModelSelection(LlmProvider.OPENAI, "gpt-4o-mini"),
+                    ModelRole.MAIN to RoleModelSelection(LlmProvider.DEEPSEEK, "deepseek-reasoner"),
+                    ModelRole.VISION to RoleModelSelection(LlmProvider.OPENAI, "gpt-4o-mini"),
                 )
             },
             customBaseUrlLoader = { "https://proxy.example.com/v1/models" },
@@ -490,12 +490,13 @@ class ProotLinuxAgentTest {
         assertEquals(customKey, bundle.envVars["CUSTOM_LLM_API_KEY"])
         assertEquals("https://proxy.example.com/v1", bundle.envVars["CUSTOM_LLM_BASE_URL"])
 
-        // 默认通用变量优先取 COMPLEX_PLANNING
+        // 默认通用变量优先取 MAIN
         assertEquals("deepseek", bundle.envVars["MAID_LLM_PROVIDER"])
         assertEquals("deepseek-reasoner", bundle.envVars["MAID_LLM_MODEL"])
         assertEquals(deepseekKey, bundle.envVars["MAID_LLM_API_KEY"])
         assertEquals("https://api.deepseek.com/v1", bundle.envVars["MAID_LLM_BASE_URL"])
-        assertEquals("gpt-4o-mini", bundle.envVars["MAID_LLM_FAST_CHEAP_MODEL"])
+        assertEquals("deepseek-reasoner", bundle.envVars["MAID_LLM_MAIN_MODEL"])
+        assertEquals("gpt-4o-mini", bundle.envVars["MAID_LLM_VISION_MODEL"])
 
         // 安全提示词中绝不能包含任何明文 API Key
         val promptSection = bundle.toSafePromptSection()
@@ -517,7 +518,7 @@ class ProotLinuxAgentTest {
             requestedFilters = listOf("openai", "anthropic"),
             apiKeyLoader = { provider -> if (provider == LlmProvider.OPENAI) openaiKey else null },
             modelConfigsLoader = {
-                mapOf(ModelRole.FAST_CHEAP to RoleModelSelection(LlmProvider.OPENAI, "gpt-4o-mini"))
+                mapOf(ModelRole.MAIN to RoleModelSelection(LlmProvider.OPENAI, "gpt-4o-mini"))
             },
             customBaseUrlLoader = { "" },
         )
@@ -525,6 +526,28 @@ class ProotLinuxAgentTest {
         assertEquals("openai", filtered.envVars["MAID_LLM_PROVIDER"])
         assertFalse(filtered.envVars.containsKey("DEEPSEEK_API_KEY"))
         assertTrue(filtered.missingRequestedFilters.contains("anthropic"))
+
+        // 旧角色别名（complex_planning / fast_vision）仍能正确匹配到 MAIN / VISION
+        val legacyFiltered = ProotLlmApiEnvResolver.resolve(
+            requestedFilters = listOf("complex_planning", "fast_vision"),
+            apiKeyLoader = { provider ->
+                when (provider) {
+                    LlmProvider.DEEPSEEK -> deepseekKey
+                    LlmProvider.OPENAI -> openaiKey
+                    else -> null
+                }
+            },
+            modelConfigsLoader = {
+                mapOf(
+                    ModelRole.MAIN to RoleModelSelection(LlmProvider.DEEPSEEK, "deepseek-reasoner"),
+                    ModelRole.VISION to RoleModelSelection(LlmProvider.OPENAI, "gpt-4o-mini"),
+                )
+            },
+            customBaseUrlLoader = { "" },
+        )
+        assertEquals("deepseek-reasoner", legacyFiltered.envVars["MAID_LLM_MAIN_MODEL"])
+        assertEquals("gpt-4o-mini", legacyFiltered.envVars["MAID_LLM_VISION_MODEL"])
+        assertTrue(legacyFiltered.missingRequestedFilters.isEmpty())
     }
 
     @Test
@@ -670,7 +693,7 @@ class ProotLinuxAgentTest {
                     },
                     modelConfigsLoader = {
                         mapOf(
-                            ModelRole.COMPLEX_PLANNING to RoleModelSelection(
+                            ModelRole.MAIN to RoleModelSelection(
                                 provider = LlmProvider.DEEPSEEK,
                                 modelId = "deepseek-chat",
                             ),
@@ -781,7 +804,7 @@ class ProotLinuxAgentTest {
             apiKeyLoader = { null },
             modelConfigsLoader = {
                 mapOf(
-                    ModelRole.COMPLEX_PLANNING to RoleModelSelection(
+                    ModelRole.MAIN to RoleModelSelection(
                         provider = LlmProvider.CUSTOM,
                         customProviderId = "deepseek-proxy",
                         modelId = "deepseek-r1",

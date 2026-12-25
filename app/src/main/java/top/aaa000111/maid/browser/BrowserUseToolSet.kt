@@ -4,6 +4,8 @@ import ai.koog.agents.core.tools.annotations.LLMDescription
 import ai.koog.agents.core.tools.annotations.Tool
 import ai.koog.agents.core.tools.reflect.ToolSet
 import ai.koog.prompt.dsl.prompt
+import ai.koog.prompt.message.Attachment
+import ai.koog.prompt.message.AttachmentContent
 import android.graphics.Bitmap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -12,10 +14,12 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import top.aaa000111.maid.agent.ChatAgent
+import top.aaa000111.maid.agent.DirectImageReadToolSet
 import top.aaa000111.maid.agent.VisionToolSet
 import top.aaa000111.maid.prompt.PromptResources
 import top.aaa000111.maid.provider.ModelRole
 import top.aaa000111.maid.runtime.TimedWait
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -25,6 +29,7 @@ internal class BrowserUseToolSet(
     private val browser: HeadlessBrowser,
     private val scope: CoroutineScope,
     private val cacheDir: File,
+    private val directImageToolSet: DirectImageReadToolSet? = null,
 ) : ToolSet {
     override val name = "browser_controls"
     private val timers = ConcurrentHashMap<String, Deferred<Unit>>()
@@ -67,21 +72,21 @@ internal class BrowserUseToolSet(
     suspend fun readBrowserText(tabId: Int): String = browser.pageText(tabId)
 
     @Tool
-    @LLMDescription("Search the current rendered HTML of a tab for a specific goal. Returns findings and evidence summarized by the fast text model. Useful for links, buttons and page structure.")
+    @LLMDescription("Search the current rendered HTML of a tab for a specific goal. Returns findings and evidence summarized by the main model. Useful for links, buttons and page structure.")
     suspend fun searchBrowserHtml(
         @LLMDescription("Tab ID whose current DOM should be searched.") tabId: Int,
         @LLMDescription("Specific information to find, such as an official APK link.") goal: String,
     ): String {
         val query = goal.trim()
         require(query.length in 1..2_000) { "Search goal must contain 1 to 2000 characters" }
-        val binding = ChatAgent.resolveDefaultModelBinding(listOf(ModelRole.FAST_CHEAP))
+        val binding = ChatAgent.resolveDefaultModelBinding(listOf(ModelRole.MAIN))
         val instructions = PromptResources.read("browser/html_search.md")
         val contextTokens = binding.model.contextLength
         val reservedTokens = (contextTokens / 8).coerceIn(1_024L, 8_192L)
         // 用 UTF-8 字节保守估算输入预算，给消息封装和回复留空间。
         val availableBytes = contextTokens - reservedTokens - 512L -
             instructions.toByteArray(Charsets.UTF_8).size - query.toByteArray(Charsets.UTF_8).size
-        check(availableBytes > 0) { "快速模型的上下文不足以处理这次 HTML 搜寻" }
+        check(availableBytes > 0) { "普通模型的上下文不足以处理这次 HTML 搜寻" }
         val page = browser.pageDom(tabId, availableBytes.coerceAtMost(256L * 1024).toInt())
         check(page.html.isNotEmpty()) { "页面元数据占满了 HTML 搜寻预算" }
         val request = prompt("maid_browser_html_search") {
@@ -94,16 +99,41 @@ internal class BrowserUseToolSet(
         val summary = binding.executor.execute(request, binding.model, emptyList())
             .mapNotNull { it.content.trim().takeIf(String::isNotEmpty) }
             .joinToString("\n")
-            .ifEmpty { "快速模型未返回搜寻结果。" }
+            .ifEmpty { "模型未返回搜寻结果。" }
         return "页面 URL：${page.url}\nHTML 已截断：${page.truncated}\n$summary"
     }
 
     @Tool
-    @LLMDescription("Capture the active tab and ask the vision model about the screenshot. Returns frame ID and true pixel dimensions. Coordinate estimates use thousandths of the frame.")
+    @LLMDescription("Capture the active tab and inspect the screenshot via the configured vision model (or directly when main and vision models match). Returns frame ID and true pixel dimensions. Coordinate estimates use thousandths of the frame.")
     suspend fun inspectBrowserFrame(tabId: Int, question: String): String {
         val frame = browser.capture(tabId)
         var file: File? = null
         try {
+            val header = "frameId=${frame.id} widthPx=${frame.viewport.widthPx} heightPx=${frame.viewport.heightPx} " +
+                "densityDpi=${frame.viewport.densityDpi}"
+            val directToolSet = directImageToolSet
+            if (directToolSet != null) {
+                val bytes = withContext(Dispatchers.Default) {
+                    ByteArrayOutputStream().use { output ->
+                        check(frame.bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+                        output.toByteArray()
+                    }
+                }
+                val attachment = Attachment.Image(
+                    content = AttachmentContent.Binary.Bytes(bytes),
+                    format = "png",
+                    mimeType = "image/png",
+                    fileName = "browser_frame_${frame.id}.png",
+                )
+                val enqueued = directToolSet.enqueueDirectImage(
+                    sourceRef = "browser_frame_${frame.id}",
+                    focus = question,
+                    attachment = attachment,
+                )
+                if (enqueued) {
+                    return "$header\n已将浏览器截图直接载入原生多模态上下文，请直接观察画面并按 0..1000 相对坐标换算像素位置。"
+                }
+            }
             val imageFile = withContext(Dispatchers.IO) {
                 File.createTempFile("maid-browser-", ".png", cacheDir).also { output ->
                     file = output
@@ -114,8 +144,7 @@ internal class BrowserUseToolSet(
                 imageUri = imageFile.absolutePath,
                 question = "$question\nFor positions return x and y as integers from 0 to 1000 relative to the full image.",
             )
-            return "frameId=${frame.id} widthPx=${frame.viewport.widthPx} heightPx=${frame.viewport.heightPx} " +
-                "densityDpi=${frame.viewport.densityDpi}\n$description"
+            return "$header\n$description"
         } finally {
             frame.bitmap.recycle()
             file?.delete()

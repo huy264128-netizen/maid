@@ -51,10 +51,18 @@ internal object ModelGroupJson {
                 id,
                 (obj["name"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
                 ModelRole.entries.associateWith { role ->
-                    RoleModelHistory.decode(roles[role.keyPrefix]?.toString()).firstOrNull()
-                        ?: RoleModelSelection()
+                    decodeRoleSelection(roles, role)
                 },
             )
         }.distinctBy { it.id }
+    }
+
+    private fun decodeRoleSelection(roles: JsonObject, role: ModelRole): RoleModelSelection {
+        val candidates = role.allKeyPrefixes.mapNotNull { prefix ->
+            RoleModelHistory.decode(roles[prefix]?.toString()).firstOrNull()
+        }
+        return candidates.firstOrNull { it.isComplete }
+            ?: candidates.firstOrNull { it.provider != null }
+            ?: RoleModelSelection()
     }
 }

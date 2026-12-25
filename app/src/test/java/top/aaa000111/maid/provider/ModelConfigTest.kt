@@ -2,6 +2,10 @@ package top.aaa000111.maid.provider
 
 import ai.koog.prompt.llm.LLMCapability
 import ai.koog.prompt.llm.LLMProvider
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.mutablePreferencesOf
+import androidx.datastore.preferences.core.stringPreferencesKey
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -16,6 +20,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import top.aaa000111.maid.runtime.AppRuntime
 
 class ModelConfigTest {
 
@@ -33,16 +38,207 @@ class ModelConfigTest {
     }
 
     @Test
-    fun modelRole_hasFourExpectedRoles() {
+    fun modelRole_hasTwoUnifiedRoles() {
         assertEquals(
             listOf(
-                ModelRole.FAST_CHEAP,
-                ModelRole.COMPLEX_PLANNING,
-                ModelRole.FAST_VISION,
-                ModelRole.COMPLEX_VISION,
+                ModelRole.MAIN,
+                ModelRole.VISION,
             ),
             ModelRole.entries,
         )
+    }
+
+    @Test
+    fun autoMultimodalVisionRouting_onlyEnablesDirectMultimodalWhenMainEqualsVision() = runBlocking {
+        val multimodalMain = RoleModelSelection(
+            provider = LlmProvider.OPENAI,
+            modelId = "gpt-5",
+            modelMetadata = LlmModelMetadata(supportsVision = true, supportsTools = true),
+        )
+        val sameVision = RoleModelSelection(
+            provider = LlmProvider.OPENAI,
+            modelId = "gpt-5",
+            modelMetadata = LlmModelMetadata(supportsVision = true),
+        )
+        val differentVision = RoleModelSelection(
+            provider = LlmProvider.GEMINI,
+            modelId = "gemini-2.5-flash",
+            modelMetadata = LlmModelMetadata(supportsVision = true),
+        )
+        val customEndpointA = RoleModelSelection(
+            provider = LlmProvider.CUSTOM,
+            modelId = "qwen-vl",
+            customProviderId = "endpoint-a",
+            modelMetadata = LlmModelMetadata(supportsVision = true),
+        )
+        val customEndpointB = customEndpointA.copy(customProviderId = "endpoint-b")
+
+        // 1. MAIN == VISION -> 自动启用原生多模态
+        assertTrue(isSameModelSelection(multimodalMain, sameVision))
+        assertTrue(
+            AppRuntime.isMainModelSameAsVisionModel {
+                mapOf(ModelRole.MAIN to multimodalMain, ModelRole.VISION to sameVision)
+            },
+        )
+        assertTrue(
+            AppRuntime.shouldUseDirectMultimodalVision(
+                mapOf(ModelRole.MAIN to customEndpointA, ModelRole.VISION to customEndpointA),
+            ),
+        )
+
+        // 2. 即使 MAIN 支持多模态（supportsVision=true），只要 VISION 配置了不同模型，必须返回 false
+        assertFalse(isSameModelSelection(multimodalMain, differentVision))
+        assertFalse(
+            AppRuntime.isMainModelSameAsVisionModel {
+                mapOf(ModelRole.MAIN to multimodalMain, ModelRole.VISION to differentVision)
+            },
+        )
+        assertFalse(
+            AppRuntime.shouldUseDirectMultimodalVision(
+                mapOf(ModelRole.MAIN to customEndpointA, ModelRole.VISION to customEndpointB),
+            ),
+        )
+
+        // 3. VISION 未配置或配置不完整时，即使 MAIN 支持多模态，仍返回 false
+        assertFalse(
+            AppRuntime.isMainModelSameAsVisionModel {
+                mapOf(ModelRole.MAIN to multimodalMain, ModelRole.VISION to RoleModelSelection())
+            },
+        )
+        assertFalse(
+            AppRuntime.shouldUseDirectMultimodalVision(
+                mapOf(
+                    ModelRole.MAIN to multimodalMain,
+                    ModelRole.VISION to RoleModelSelection(provider = LlmProvider.OPENAI, modelId = null),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun modelConfigRepository_migratesLegacyFourRolePreferencesAndHistories() {
+        val prefs = mutablePreferencesOf()
+        // 写入旧版 4 角色配置：complex_planning + fast_cheap + complex_vision + fast_vision
+        prefs[stringPreferencesKey("fast_cheap_provider")] = LlmProvider.OPENAI.id
+        prefs[stringPreferencesKey("fast_cheap_model")] = "gpt-4o-mini"
+        prefs[stringPreferencesKey("complex_planning_provider")] = LlmProvider.ANTHROPIC.id
+        prefs[stringPreferencesKey("complex_planning_model")] = "claude-sonnet-4-5"
+        prefs[stringPreferencesKey("complex_planning_reasoning_effort")] = ModelReasoningEffort.HIGH.id
+        prefs[longPreferencesKey("complex_planning_meta_context_length")] = 200_000L
+        prefs[booleanPreferencesKey("complex_planning_meta_vision")] = true
+
+        prefs[stringPreferencesKey("fast_vision_provider")] = LlmProvider.GEMINI.id
+        prefs[stringPreferencesKey("fast_vision_model")] = "gemini-2.5-flash"
+        prefs[stringPreferencesKey("complex_vision_provider")] = LlmProvider.GEMINI.id
+        prefs[stringPreferencesKey("complex_vision_model")] = "gemini-2.5-pro"
+
+        val planningHist = RoleModelSelection(LlmProvider.ANTHROPIC, "claude-sonnet-4-5")
+        val fastHist = RoleModelSelection(LlmProvider.OPENAI, "gpt-4o-mini")
+        val duplicateFastHist = RoleModelSelection(LlmProvider.ANTHROPIC, "claude-sonnet-4-5", reasoningEffort = ModelReasoningEffort.LOW)
+        prefs[stringPreferencesKey("complex_planning_selection_history")] = RoleModelHistory.encode(listOf(planningHist))
+        prefs[stringPreferencesKey("fast_cheap_selection_history")] = RoleModelHistory.encode(listOf(duplicateFastHist, fastHist))
+
+        val complexVisionHist = RoleModelSelection(LlmProvider.GEMINI, "gemini-2.5-pro")
+        val fastVisionHist = RoleModelSelection(LlmProvider.GEMINI, "gemini-2.5-flash")
+        prefs[stringPreferencesKey("complex_vision_selection_history")] = RoleModelHistory.encode(listOf(complexVisionHist))
+        prefs[stringPreferencesKey("fast_vision_selection_history")] = RoleModelHistory.encode(listOf(fastVisionHist))
+
+        // 读取时 MAIN 优先取 complex_planning，VISION 优先取 complex_vision
+        val migrated = ModelConfigRepository.readConfigsFromPreferences(prefs)
+        assertEquals(LlmProvider.ANTHROPIC, migrated[ModelRole.MAIN]?.provider)
+        assertEquals("claude-sonnet-4-5", migrated[ModelRole.MAIN]?.normalizedModelId)
+        assertEquals(ModelReasoningEffort.HIGH, migrated[ModelRole.MAIN]?.reasoningEffort)
+        assertEquals(200_000L, migrated[ModelRole.MAIN]?.modelMetadata?.contextLength)
+        assertEquals(LlmProvider.GEMINI, migrated[ModelRole.VISION]?.provider)
+        assertEquals("gemini-2.5-pro", migrated[ModelRole.VISION]?.normalizedModelId)
+
+        // 历史合并去重并保持优先顺序（complex_planning 优先于 fast_cheap）
+        val mainHistory = ModelConfigRepository.readHistoryFromPreferences(prefs, ModelRole.MAIN)
+        assertEquals(listOf(planningHist, fastHist), mainHistory)
+        val visionHistory = ModelConfigRepository.readHistoryFromPreferences(prefs, ModelRole.VISION)
+        assertEquals(listOf(complexVisionHist, fastVisionHist), visionHistory)
+
+        // 若 complex_planning / complex_vision 缺失，则回退到 fast_cheap / fast_vision
+        val fallbackPrefs = mutablePreferencesOf()
+        fallbackPrefs[stringPreferencesKey("fast_cheap_provider")] = LlmProvider.OPENAI.id
+        fallbackPrefs[stringPreferencesKey("fast_cheap_model")] = "gpt-4o-mini"
+        fallbackPrefs[stringPreferencesKey("fast_vision_provider")] = LlmProvider.GEMINI.id
+        fallbackPrefs[stringPreferencesKey("fast_vision_model")] = "gemini-2.5-flash"
+        val fallbackMigrated = ModelConfigRepository.readConfigsFromPreferences(fallbackPrefs)
+        assertEquals(RoleModelSelection(LlmProvider.OPENAI, "gpt-4o-mini"), fallbackMigrated[ModelRole.MAIN])
+        assertEquals(RoleModelSelection(LlmProvider.GEMINI, "gemini-2.5-flash"), fallbackMigrated[ModelRole.VISION])
+
+        // 若仅有部分配置（provider 已选、model 为空），应保留最佳部分选择
+        val partialPrefs = mutablePreferencesOf()
+        partialPrefs[stringPreferencesKey("complex_planning_provider")] = LlmProvider.DEEPSEEK.id
+        val partialMigrated = ModelConfigRepository.readConfigsFromPreferences(partialPrefs)
+        assertEquals(RoleModelSelection(LlmProvider.DEEPSEEK, null), partialMigrated[ModelRole.MAIN])
+
+        // 写入新配置后清理旧键，且保留合并后的历史记录；清空角色后不会复活旧键
+        val newMain = RoleModelSelection(LlmProvider.OPENAI, "gpt-5")
+        ModelConfigRepository.writeRoleConfig(prefs, ModelRole.MAIN, newMain)
+        assertNull(prefs[stringPreferencesKey("complex_planning_provider")])
+        assertNull(prefs[stringPreferencesKey("fast_cheap_provider")])
+        assertEquals(newMain, ModelConfigRepository.readConfigsFromPreferences(prefs)[ModelRole.MAIN])
+        val savedMainHistory = ModelConfigRepository.readHistoryFromPreferences(prefs, ModelRole.MAIN)
+        assertEquals(listOf("gpt-5", "claude-sonnet-4-5", "gpt-4o-mini"), savedMainHistory.map { it.normalizedModelId })
+
+        ModelConfigRepository.writeRoleConfig(prefs, ModelRole.MAIN, RoleModelSelection())
+        assertEquals(RoleModelSelection(), ModelConfigRepository.readConfigsFromPreferences(prefs)[ModelRole.MAIN])
+    }
+
+    @Test
+    fun modelGroupJson_migratesLegacyFourRoleGroupsAndEncodesCleanTwoRoles() {
+        val legacyJson = """
+            [
+              {
+                "id": "g1",
+                "name": "旧四角色组",
+                "roles": {
+                  "fast_cheap": [{"provider":"openai","model":"gpt-4o-mini"}],
+                  "complex_planning": [{"provider":"anthropic","model":"claude-sonnet-4-5"}],
+                  "fast_vision": [{"provider":"gemini","model":"gemini-2.5-flash"}],
+                  "complex_vision": [{"provider":"gemini","model":"gemini-2.5-pro"}]
+                }
+              },
+              {
+                "id": "g2",
+                "name": "仅快速角色组",
+                "roles": {
+                  "fast_cheap": [{"provider":"openai","model":"gpt-4o-mini"}],
+                  "fast_vision": [{"provider":"openai","model":"gpt-4o-mini"}]
+                }
+              }
+            ]
+        """.trimIndent()
+
+        val decoded = ModelGroupJson.decode(legacyJson)
+        assertEquals(2, decoded.size)
+        assertEquals(
+            RoleModelSelection(LlmProvider.ANTHROPIC, "claude-sonnet-4-5"),
+            decoded[0].selections[ModelRole.MAIN],
+        )
+        assertEquals(
+            RoleModelSelection(LlmProvider.GEMINI, "gemini-2.5-pro"),
+            decoded[0].selections[ModelRole.VISION],
+        )
+        assertEquals(
+            RoleModelSelection(LlmProvider.OPENAI, "gpt-4o-mini"),
+            decoded[1].selections[ModelRole.MAIN],
+        )
+        assertEquals(
+            RoleModelSelection(LlmProvider.OPENAI, "gpt-4o-mini"),
+            decoded[1].selections[ModelRole.VISION],
+        )
+
+        val reEncoded = ModelGroupJson.encode(decoded)
+        assertTrue(reEncoded.contains("\"main\""))
+        assertTrue(reEncoded.contains("\"vision\""))
+        assertFalse(reEncoded.contains("complex_planning"))
+        assertFalse(reEncoded.contains("fast_cheap"))
+        assertFalse(reEncoded.contains("complex_vision"))
+        assertFalse(reEncoded.contains("fast_vision"))
+        assertEquals(decoded, ModelGroupJson.decode(reEncoded))
     }
 
     @Test

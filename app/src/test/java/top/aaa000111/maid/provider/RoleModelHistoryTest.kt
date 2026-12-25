@@ -14,8 +14,8 @@ class RoleModelHistoryTest {
         reasoningEffort = ModelReasoningEffort.HIGH,
     )
     private val b = a.copy(modelId = "model-b", reasoningEffort = ModelReasoningEffort.LOW)
-    private val role = ModelRole.FAST_CHEAP
-    private val historyKey = stringPreferencesKey("fast_cheap_selection_history")
+    private val role = ModelRole.MAIN
+    private val historyKey = stringPreferencesKey("main_selection_history")
 
     @Test
     fun switchingModelsRestoresEffortAndReselectingCurrentModelKeepsIt() {
@@ -34,7 +34,7 @@ class RoleModelHistoryTest {
     @Test
     fun persistenceSurvivesSwitchesWithoutOverwritingOtherRoles() {
         val prefs = mutablePreferencesOf()
-        ModelConfigRepository.writeRoleConfig(prefs, ModelRole.COMPLEX_PLANNING, b)
+        ModelConfigRepository.writeRoleConfig(prefs, ModelRole.VISION, b)
         ModelConfigRepository.writeRoleConfig(prefs, role, a)
         ModelConfigRepository.writeRoleConfig(prefs, role, b)
         val history = RoleModelHistory.decode(prefs[historyKey])
@@ -43,7 +43,7 @@ class RoleModelHistoryTest {
         ModelConfigRepository.writeRoleConfig(prefs, role, restored)
         val configs = ModelConfigRepository.readConfigsFromPreferences(prefs)
         assertEquals(a, configs[role])
-        assertEquals(b, configs[ModelRole.COMPLEX_PLANNING])
+        assertEquals(b, configs[ModelRole.VISION])
         assertEquals(listOf(a, b), RoleModelHistory.decode(prefs[historyKey]))
     }
 
@@ -90,11 +90,10 @@ class RoleModelHistoryTest {
     }
 
     @Test
-    fun allFourRolesKeepIndependentSettingsForTheSameModel() {
+    fun allRolesKeepIndependentSettingsForTheSameModel() {
         val prefs = mutablePreferencesOf()
         val efforts = listOf(
             ModelReasoningEffort.LOW, ModelReasoningEffort.HIGH,
-            ModelReasoningEffort.MINIMAL, ModelReasoningEffort.XHIGH,
         )
         val expected = ModelRole.entries.mapIndexed { index, role ->
             role to a.copy(reasoningEffort = efforts[index])
@@ -113,7 +112,7 @@ class RoleModelHistoryTest {
     @Test
     fun clearingEffortRemovesSavedPreferenceAndSurvivesReselectingTheModel() {
         val prefs = mutablePreferencesOf()
-        val effortKey = stringPreferencesKey("fast_cheap_reasoning_effort")
+        val effortKey = stringPreferencesKey("main_reasoning_effort")
         ModelConfigRepository.writeRoleConfig(prefs, role, a)
         assertEquals("high", prefs[effortKey])
 

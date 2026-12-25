@@ -570,7 +570,7 @@ class ChatAgent(
         if (directImageInputProvider != null) {
             return directImageInputProvider.invoke()
         }
-        return isFastChatSameAsFastVision()
+        return AppRuntime.isMainModelSameAsVisionModel()
     }
 
     private suspend fun prepareUserPromptPayload(
@@ -674,7 +674,7 @@ class ChatAgent(
         const val DEFAULT_TEMPERATURE = 0.7
 
         val DEFAULT_MODEL_ROLES: List<ModelRole> = listOf(
-            ModelRole.FAST_CHEAP,
+            ModelRole.MAIN,
         )
 
         val DEFAULT_LOAD_MEMORY_SCOPES: List<MemoryScopeType> = listOf(
@@ -693,22 +693,10 @@ class ChatAgent(
         internal fun isSameModelSelection(
             first: RoleModelSelection?,
             second: RoleModelSelection?,
-        ): Boolean {
-            val normalizedFirst = first?.takeIf { it.isComplete } ?: return false
-            val normalizedSecond = second?.takeIf { it.isComplete } ?: return false
-            return normalizedFirst.provider == normalizedSecond.provider &&
-                normalizedFirst.normalizedCustomProviderId == normalizedSecond.normalizedCustomProviderId &&
-                normalizedFirst.normalizedModelId == normalizedSecond.normalizedModelId
-        }
+        ): Boolean = AppRuntime.isSameModelSelection(first, second)
 
-        internal suspend fun isFastChatSameAsFastVision(): Boolean {
-            if (!ModelConfigRepository.isReady) return false
-            val configs = ModelConfigRepository.getAllConfigs()
-            return isSameModelSelection(
-                configs[ModelRole.FAST_CHEAP],
-                configs[ModelRole.FAST_VISION],
-            )
-        }
+        internal suspend fun isMainModelSameAsVisionModel(): Boolean =
+            AppRuntime.isMainModelSameAsVisionModel()
 
         private fun mergeTools(
             base: ToolRegistry,

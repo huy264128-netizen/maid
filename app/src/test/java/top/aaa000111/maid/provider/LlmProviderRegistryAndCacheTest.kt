@@ -94,20 +94,20 @@ class LlmProviderRegistryAndCacheTest {
         var chatGptReady = true
 
         val configs = mapOf(
-            ModelRole.COMPLEX_PLANNING to RoleModelSelection(
+            ModelRole.MAIN to RoleModelSelection(
                 provider = LlmProvider.CHATGPT,
                 modelId = "gpt-5.4",
                 modelMetadata = LlmModelMetadata(contextLength = 272_000L, supportsVision = true),
             ),
-            ModelRole.FAST_CHEAP to RoleModelSelection(
+            ModelRole.VISION to RoleModelSelection(
                 provider = LlmProvider.OPENAI,
                 modelId = "gpt-4o-mini",
             ),
         )
 
-        // 1. 首次解析命中 COMPLEX_PLANNING (ChatGPT) 并缓存
+        // 1. 首次解析命中 MAIN (ChatGPT) 并缓存
         AppRuntime.cacheRoleExecutor(
-            ModelRole.COMPLEX_PLANNING,
+            ModelRole.MAIN,
             CachedRoleExecutor(
                 provider = LlmProvider.CHATGPT,
                 customProviderId = null,
@@ -116,7 +116,7 @@ class LlmProviderRegistryAndCacheTest {
             ),
         )
         val initialBinding = AppRuntime.resolveModelBinding(
-            preferredRoles = listOf(ModelRole.COMPLEX_PLANNING, ModelRole.FAST_CHEAP),
+            preferredRoles = listOf(ModelRole.MAIN, ModelRole.VISION),
             configsLoader = { configs },
             availabilityChecker = { provider, _ ->
                 if (provider == LlmProvider.CHATGPT && !chatGptReady) {
@@ -134,10 +134,10 @@ class LlmProviderRegistryAndCacheTest {
         assertSame(chatGptExec, initialBinding.executor)
         assertEquals(272_000L, initialBinding.model.contextLength)
 
-        // 2. ChatGPT 会话失效后，resolveModelBinding 自动淘汰 COMPLEX_PLANNING 缓存并回退至 FAST_CHEAP
+        // 2. ChatGPT 会话失效后，resolveModelBinding 自动淘汰 MAIN 缓存并回退至候选角色
         chatGptReady = false
         val fallbackBinding = AppRuntime.resolveModelBinding(
-            preferredRoles = listOf(ModelRole.COMPLEX_PLANNING, ModelRole.FAST_CHEAP),
+            preferredRoles = listOf(ModelRole.MAIN, ModelRole.VISION),
             configsLoader = { configs },
             availabilityChecker = { provider, _ ->
                 if (provider == LlmProvider.CHATGPT && !chatGptReady) {
@@ -150,7 +150,7 @@ class LlmProviderRegistryAndCacheTest {
                 if (provider == LlmProvider.OPENAI) openAiExec else chatGptExec
             },
         )
-        assertNull(AppRuntime.getCachedRoleExecutor(ModelRole.COMPLEX_PLANNING))
+        assertNull(AppRuntime.getCachedRoleExecutor(ModelRole.MAIN))
         assertEquals(LlmProvider.OPENAI, fallbackBinding.provider)
         assertEquals("gpt-4o-mini", fallbackBinding.model.id)
         assertSame(openAiExec, fallbackBinding.executor)
@@ -162,21 +162,21 @@ class LlmProviderRegistryAndCacheTest {
         val execOllama = DummyPromptExecutor("custom-ollama")
 
         AppRuntime.cacheRoleExecutor(
-            ModelRole.FAST_CHEAP,
+            ModelRole.MAIN,
             CachedRoleExecutor(LlmProvider.CUSTOM, CustomProviderProfile.DEFAULT_ID, "m1", execDefault),
         )
         AppRuntime.cacheRoleExecutor(
-            ModelRole.COMPLEX_PLANNING,
+            ModelRole.VISION,
             CachedRoleExecutor(LlmProvider.CUSTOM, "ollama", "qwen3", execOllama),
         )
 
         AppRuntime.invalidateExecutorsForProvider(LlmProvider.CUSTOM, customProviderId = "ollama")
-        assertNotNull(AppRuntime.getCachedRoleExecutor(ModelRole.FAST_CHEAP))
-        assertNull(AppRuntime.getCachedRoleExecutor(ModelRole.COMPLEX_PLANNING))
+        assertNotNull(AppRuntime.getCachedRoleExecutor(ModelRole.MAIN))
+        assertNull(AppRuntime.getCachedRoleExecutor(ModelRole.VISION))
 
         AppRuntime.invalidateExecutorsForProvider(LlmProvider.CUSTOM)
-        assertNull(AppRuntime.getCachedRoleExecutor(ModelRole.FAST_CHEAP))
-        assertFalse(AppRuntime.fastCheapExecutor != null)
+        assertNull(AppRuntime.getCachedRoleExecutor(ModelRole.MAIN))
+        assertFalse(AppRuntime.mainExecutor != null)
     }
 
     @Test
@@ -207,17 +207,17 @@ class LlmProviderRegistryAndCacheTest {
 
         // 两个角色共享同一个执行器实例时，淘汰其中一个角色不应提前关闭执行器
         AppRuntime.cacheRoleExecutor(
-            ModelRole.FAST_CHEAP,
+            ModelRole.MAIN,
             CachedRoleExecutor(LlmProvider.OPENAI, null, "gpt-4o-mini", closeableExec),
         )
         AppRuntime.cacheRoleExecutor(
-            ModelRole.FAST_VISION,
+            ModelRole.VISION,
             CachedRoleExecutor(LlmProvider.OPENAI, null, "gpt-4o-mini", closeableExec),
         )
 
         val replacement = DummyPromptExecutor("replacement")
         AppRuntime.cacheRoleExecutor(
-            ModelRole.FAST_CHEAP,
+            ModelRole.MAIN,
             CachedRoleExecutor(LlmProvider.GEMINI, null, "gemini-2.5-flash", replacement),
         )
         assertEquals(0, closedCount)

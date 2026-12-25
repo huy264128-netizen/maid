@@ -332,8 +332,8 @@ class KoogModelProviderTest {
 
     @Test
     fun fallbackRoleDeterminesContextWindowAndOversizedUserInputFailsBeforeTransport() = runBlocking {
-        val primary = ModelRole.COMPLEX_PLANNING
-        val fallback = ModelRole.FAST_CHEAP
+        val primary = ModelRole.MAIN
+        val fallback = ModelRole.VISION
         val seen = mutableListOf<Prompt>()
         val executor = MemoryExecutor(complete = { prompt, actual, _ ->
             assertEquals("fixture-secondary", actual.id)

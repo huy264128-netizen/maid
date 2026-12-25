@@ -425,7 +425,7 @@ class ResearchInternalToolSet(
  * 联网信息调研智能体（ResearchAgent）：
  * 1. 负责拆解调研问题、按领域调用分类搜索工具与页面阅读工具（[readWebPage] / [readRawPage]），
  *    交叉验证并输出结构化、带来源引用的结论；
- * 2. 模型绑定优先使用 [ModelRole.COMPLEX_PLANNING]（回退 [ModelRole.FAST_CHEAP]）；
+ * 2. 模型绑定使用 [ModelRole.MAIN]；
  * 3. 可通过 [asToolRegistry] 作为 `executeResearchTask` 工具挂载给 [PlannerAgent] 与 [ChatAgent]。
  */
 class ResearchAgent(
@@ -498,7 +498,7 @@ class ResearchAgent(
         )
 
         val useDirectImageInput = directImageInputProvider?.invoke()
-            ?: DeviceActionAgent.isComplexPlanningSameAsComplexVision()
+            ?: AppRuntime.isMainModelSameAsVisionModel()
         val directImageToolSet = if (useDirectImageInput) {
             DirectImageReadToolSet(
                 imageAttachmentResolver = imageAttachmentResolver ?: VisionToolSet::resolveImageAttachment,
@@ -591,8 +591,7 @@ class ResearchAgent(
         const val DEFAULT_TEMPERATURE = 0.2
 
         val DEFAULT_MODEL_ROLES: List<ModelRole> = listOf(
-            ModelRole.COMPLEX_PLANNING,
-            ModelRole.FAST_CHEAP,
+            ModelRole.MAIN,
         )
 
         val default: ResearchAgent by lazy { ResearchAgent() }

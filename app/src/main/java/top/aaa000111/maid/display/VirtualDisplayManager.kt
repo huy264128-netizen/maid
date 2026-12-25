@@ -192,7 +192,7 @@ class VirtualDisplayManager(context: Context) : AutoCloseable, ToolSet {
     }
 
     @Tool
-    @LLMDescription("Inspect a screenshot of the bound virtual display using the configured fast vision model. Returns the native display dimensions for converting relative coordinates into pixels.")
+    @LLMDescription("Inspect a screenshot of the bound virtual display using the configured vision model. Returns the native display dimensions for converting relative coordinates into pixels.")
     suspend fun inspectVirtualDisplay(question: String = ""): String {
         val frame = withActiveDisplay { target ->
             val bitmap = snapshotFrame()

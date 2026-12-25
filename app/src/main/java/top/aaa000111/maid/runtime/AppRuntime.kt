@@ -126,7 +126,7 @@ data class AppBuildInfo(
 
 /**
  * 应用运行时全局单例：
- * 统一初始化并持有应用级单例组件、构建信息以及四个 Koog 提示词执行器变量。
+ * 统一初始化并持有应用级单例组件、构建信息以及两个 Koog 提示词执行器变量（普通模型与视觉模型）。
  */
 object AppRuntime {
     val chatAgentManager get() = top.aaa000111.maid.agent.ChatAgentManager.default
@@ -183,25 +183,15 @@ object AppRuntime {
     private val cachedRoleExecutors = ConcurrentHashMap<ModelRole, CachedRoleExecutor>()
     private val directRoleExecutors = ConcurrentHashMap<ModelRole, PromptExecutor>()
 
-    /** 快速廉价应答模型执行器 */
-    var fastCheapExecutor: PromptExecutor?
-        get() = getRoleExecutor(ModelRole.FAST_CHEAP)
-        set(value) = setDirectRoleExecutor(ModelRole.FAST_CHEAP, value)
+    /** 普通模型执行器 */
+    var mainExecutor: PromptExecutor?
+        get() = getRoleExecutor(ModelRole.MAIN)
+        set(value) = setDirectRoleExecutor(ModelRole.MAIN, value)
 
-    /** 复杂规划模型执行器 */
-    var complexPlanningExecutor: PromptExecutor?
-        get() = getRoleExecutor(ModelRole.COMPLEX_PLANNING)
-        set(value) = setDirectRoleExecutor(ModelRole.COMPLEX_PLANNING, value)
-
-    /** 快速视觉模型执行器 */
-    var fastVisionExecutor: PromptExecutor?
-        get() = getRoleExecutor(ModelRole.FAST_VISION)
-        set(value) = setDirectRoleExecutor(ModelRole.FAST_VISION, value)
-
-    /** 复杂视觉模型执行器 */
-    var complexVisionExecutor: PromptExecutor?
-        get() = getRoleExecutor(ModelRole.COMPLEX_VISION)
-        set(value) = setDirectRoleExecutor(ModelRole.COMPLEX_VISION, value)
+    /** 视觉模型执行器 */
+    var visionExecutor: PromptExecutor?
+        get() = getRoleExecutor(ModelRole.VISION)
+        set(value) = setDirectRoleExecutor(ModelRole.VISION, value)
 
     private fun getRoleExecutor(role: ModelRole): PromptExecutor? {
         return cachedRoleExecutors[role]?.executor ?: directRoleExecutors[role]
@@ -662,7 +652,7 @@ object AppRuntime {
     }
 
     /**
-     * 根据本地保存的四种模型配置与 [LlmProviderRegistry] 中对应服务商的适配器，刷新四个 Koog `PromptExecutor`。
+     * 根据本地保存的模型配置与 [LlmProviderRegistry] 中对应服务商的适配器，刷新 Koog `PromptExecutor`。
      */
     suspend fun syncModelExecutors() {
         if (!initialized) return
@@ -715,7 +705,7 @@ object AppRuntime {
         },
     ): ChatModelBinding {
         val configs = configsLoader()
-        val candidateRoles = preferredRoles.ifEmpty { listOf(ModelRole.FAST_CHEAP) }
+        val candidateRoles = preferredRoles.ifEmpty { listOf(ModelRole.MAIN) }
         var firstUnavailableReason: String? = null
 
         for (role in candidateRoles) {
@@ -781,6 +771,51 @@ object AppRuntime {
         }
         error("No chat model configured for roles: ${candidateRoles.joinToString { it.name }}")
     }
+
+    /**
+     * 判断两个角色模型选择是否指向同一模型配置（服务商、自定义端点与模型 ID 均一致）。
+     */
+    fun isSameModelSelection(
+        first: RoleModelSelection?,
+        second: RoleModelSelection?,
+    ): Boolean = top.aaa000111.maid.provider.isSameModelSelection(first, second)
+
+    /**
+     * 仅当普通模型（[ModelRole.MAIN]）与视觉模型（[ModelRole.VISION]）配置为同一模型时返回 `true`。
+     * 即使普通模型支持多模态，只要视觉模型配置了不同模型（或未配置），均返回 `false`，避免绕过用户指定的视觉模型。
+     */
+    fun shouldUseDirectMultimodalVision(
+        configs: Map<ModelRole, RoleModelSelection>,
+    ): Boolean = isSameModelSelection(
+        configs[ModelRole.MAIN],
+        configs[ModelRole.VISION],
+    )
+
+    /**
+     * 检查当前配置中普通模型（[ModelRole.MAIN]）与视觉模型（[ModelRole.VISION]）是否指向同一模型。
+     */
+    suspend fun isMainModelSameAsVisionModel(
+        configsLoader: suspend () -> Map<ModelRole, RoleModelSelection> = {
+            if (ModelConfigRepository.isReady) {
+                ModelConfigRepository.getAllConfigs()
+            } else {
+                emptyMap()
+            }
+        },
+    ): Boolean = shouldUseDirectMultimodalVision(configsLoader())
+
+    /**
+     * 统一自动多模态视觉开关：当且仅当普通模型与视觉模型配置一致时启用主模型直接多模态识图。
+     */
+    suspend fun shouldUseDirectMultimodalVision(
+        configsLoader: suspend () -> Map<ModelRole, RoleModelSelection> = {
+            if (ModelConfigRepository.isReady) {
+                ModelConfigRepository.getAllConfigs()
+            } else {
+                emptyMap()
+            }
+        },
+    ): Boolean = isMainModelSameAsVisionModel(configsLoader)
 
     /**
      * 根据已持久化的 [TinyModelConfigRepository] 配置与当前可用模型列表，刷新运行中的 [tinyModel]。

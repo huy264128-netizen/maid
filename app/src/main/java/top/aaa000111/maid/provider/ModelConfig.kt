@@ -17,33 +17,30 @@ import io.ktor.client.HttpClient
 import top.aaa000111.maid.R
 
 /**
- * 应用内四个能力分层的模型角色，对应 `AppRuntime` 中的四个 `PromptExecutor`。
+ * 应用内两个模型角色（普通模型与视觉模型），对应 `AppRuntime` 中的两个 `PromptExecutor`。
  */
 enum class ModelRole(
     val keyPrefix: String,
     @param:StringRes val titleRes: Int,
     @param:StringRes val descriptionRes: Int,
+    val legacyKeyPrefixes: List<String> = emptyList(),
 ) {
-    FAST_CHEAP(
-        keyPrefix = "fast_cheap",
-        titleRes = R.string.settings_model_role_fast_cheap_title,
-        descriptionRes = R.string.settings_model_role_fast_cheap_desc,
+    MAIN(
+        keyPrefix = "main",
+        titleRes = R.string.settings_model_role_main_title,
+        descriptionRes = R.string.settings_model_role_main_desc,
+        legacyKeyPrefixes = listOf("complex_planning", "fast_cheap"),
     ),
-    COMPLEX_PLANNING(
-        keyPrefix = "complex_planning",
-        titleRes = R.string.settings_model_role_complex_planning_title,
-        descriptionRes = R.string.settings_model_role_complex_planning_desc,
+    VISION(
+        keyPrefix = "vision",
+        titleRes = R.string.settings_model_role_vision_title,
+        descriptionRes = R.string.settings_model_role_vision_desc,
+        legacyKeyPrefixes = listOf("complex_vision", "fast_vision"),
     ),
-    FAST_VISION(
-        keyPrefix = "fast_vision",
-        titleRes = R.string.settings_model_role_fast_vision_title,
-        descriptionRes = R.string.settings_model_role_fast_vision_desc,
-    ),
-    COMPLEX_VISION(
-        keyPrefix = "complex_vision",
-        titleRes = R.string.settings_model_role_complex_vision_title,
-        descriptionRes = R.string.settings_model_role_complex_vision_desc,
-    ),
+    ;
+
+    val allKeyPrefixes: List<String>
+        get() = listOf(keyPrefix) + legacyKeyPrefixes
 }
 
 /**
@@ -107,6 +104,20 @@ data class RoleModelSelection(
 
     val providerCacheKey: String?
         get() = provider?.let { ModelProviderTarget.providerCacheKey(it, normalizedCustomProviderId) }
+}
+
+/**
+ * 判断两个角色模型选择是否指向同一个完整配置的模型（服务商、自定义端点与模型 ID 均一致）。
+ */
+fun isSameModelSelection(
+    first: RoleModelSelection?,
+    second: RoleModelSelection?,
+): Boolean {
+    val normalizedFirst = first?.takeIf { it.isComplete } ?: return false
+    val normalizedSecond = second?.takeIf { it.isComplete } ?: return false
+    return normalizedFirst.provider == normalizedSecond.provider &&
+        normalizedFirst.normalizedCustomProviderId == normalizedSecond.normalizedCustomProviderId &&
+        normalizedFirst.normalizedModelId == normalizedSecond.normalizedModelId
 }
 
 /**

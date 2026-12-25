@@ -41,8 +41,8 @@ private fun SettingsHomePreview() {
                     LlmProvider.DEEPSEEK to "sk-deepseek-99998888",
                 ),
                 savedModelConfigs = mapOf(
-                    ModelRole.FAST_CHEAP to RoleModelSelection(LlmProvider.OPENAI, "gpt-4o-mini"),
-                    ModelRole.COMPLEX_PLANNING to RoleModelSelection(LlmProvider.OPENAI, "gpt-5"),
+                    ModelRole.MAIN to RoleModelSelection(LlmProvider.OPENAI, "gpt-5"),
+                    ModelRole.VISION to RoleModelSelection(LlmProvider.OPENAI, "gpt-4o-mini"),
                 ),
                 isLoaded = true,
             ),
@@ -96,10 +96,8 @@ private fun ModelSelectionScreenPreview() {
                 ),
                 loadingModelProviders = setOf(ModelProviderTarget.providerCacheKey(LlmProvider.ANTHROPIC)),
                 draftModelConfigs = mapOf(
-                    ModelRole.FAST_CHEAP to RoleModelSelection(LlmProvider.OPENAI, "gpt-4o-mini"),
-                    ModelRole.COMPLEX_PLANNING to RoleModelSelection(LlmProvider.ANTHROPIC, null),
-                    ModelRole.FAST_VISION to RoleModelSelection(LlmProvider.GEMINI, "gemini-2.5-flash"),
-                    ModelRole.COMPLEX_VISION to RoleModelSelection(),
+                    ModelRole.MAIN to RoleModelSelection(LlmProvider.OPENAI, "gpt-5"),
+                    ModelRole.VISION to RoleModelSelection(LlmProvider.GEMINI, "gemini-2.5-flash"),
                 ),
                 isLoaded = true,
             ),

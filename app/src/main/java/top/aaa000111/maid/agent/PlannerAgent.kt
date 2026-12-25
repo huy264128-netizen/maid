@@ -304,7 +304,7 @@ class PlannerAgent(
         if (directImageInputProvider != null) {
             return directImageInputProvider.invoke()
         }
-        return DeviceActionAgent.isComplexPlanningSameAsComplexVision()
+        return AppRuntime.isMainModelSameAsVisionModel()
     }
 
     private suspend fun prepareCheckpointPromptPayload(
@@ -373,8 +373,7 @@ class PlannerAgent(
         const val DEFAULT_TEMPERATURE = 0.3
 
         val DEFAULT_MODEL_ROLES: List<ModelRole> = listOf(
-            ModelRole.COMPLEX_PLANNING,
-            ModelRole.FAST_CHEAP,
+            ModelRole.MAIN,
         )
 
         val DEFAULT_SYSTEM_PROMPT: String
@@ -434,10 +433,8 @@ class PlannerAgent(
                         "未配置"
                     }
                     val roleLabel = when (role) {
-                        ModelRole.FAST_CHEAP -> "快速廉价应答模型 (FAST_CHEAP)"
-                        ModelRole.COMPLEX_PLANNING -> "复杂规划模型 (COMPLEX_PLANNING)"
-                        ModelRole.FAST_VISION -> "快速视觉模型 (FAST_VISION)"
-                        ModelRole.COMPLEX_VISION -> "复杂视觉模型 (COMPLEX_VISION)"
+                        ModelRole.MAIN -> "普通模型 (MAIN)"
+                        ModelRole.VISION -> "视觉模型 (VISION)"
                     }
                     appendLine("- $roleLabel：$statusText")
                 }

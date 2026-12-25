@@ -169,12 +169,12 @@ class VisionToolSetTest {
         assertTrue(missingResult.contains("无法读取或解析图片 URI"))
 
         val unconfiguredToolSet = VisionToolSet(
-            visionBindingProvider = { error("No chat model configured for roles: FAST_VISION") },
+            visionBindingProvider = { error("No chat model configured for roles: VISION") },
         )
         val unconfiguredResult = unconfiguredToolSet.analyzeImage(
             imageUri = "https://example.com/a.png",
             question = "描述图片",
         )
-        assertTrue(unconfiguredResult.contains("快速视觉模型不可用"))
+        assertTrue(unconfiguredResult.contains("视觉模型不可用"))
     }
 }

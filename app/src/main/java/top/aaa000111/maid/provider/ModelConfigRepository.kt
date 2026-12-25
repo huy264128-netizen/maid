@@ -70,8 +70,9 @@ internal object CustomProviderProfileSerializer {
 }
 
 /**
- * 持久化存储四种能力模型角色（快速廉价、复杂规划、快速视觉、复杂视觉）的 Provider、Model、
- * 模型能力元数据快照，以及多自定义 OpenAI 兼容端点档案（全局单例）。
+ * 持久化存储两个模型角色（普通模型、视觉模型）的 Provider、Model、
+ * 模型能力元数据快照，以及多自定义 OpenAI 兼容端点档案（全局单例）；
+ * 读取时自动向后兼容旧版四角色（`fast_cheap`、`complex_planning`、`fast_vision`、`complex_vision`）配置与历史。
  */
 object ModelConfigRepository {
 
@@ -109,7 +110,7 @@ object ModelConfigRepository {
     fun observeModelHistory(): Flow<Map<ModelRole, List<RoleModelSelection>>> {
         return requireContext().modelConfigDataStore.data.map { prefs ->
             ModelRole.entries.associateWith { role ->
-                RoleModelHistory.decode(prefs[historyPrefKey(role)])
+                readHistoryFromPreferences(prefs, role)
             }
         }.flowOn(Dispatchers.IO)
     }
@@ -342,35 +343,39 @@ object ModelConfigRepository {
         selection: RoleModelSelection,
         historyOverrides: List<RoleModelSelection> = emptyList(),
     ) {
-        val previous = readConfigsFromPreferences(prefs).getValue(role)
-        var history = RoleModelHistory.remember(RoleModelHistory.decode(prefs[historyPrefKey(role)]), previous)
+        val previous = readRoleConfigFromPreferences(prefs, role)
+        var history = RoleModelHistory.remember(readHistoryFromPreferences(prefs, role), previous)
         historyOverrides.asReversed().forEach { history = RoleModelHistory.remember(history, it) }
         history = RoleModelHistory.remember(history, selection)
-        prefs[historyPrefKey(role)] = RoleModelHistory.encode(history)
+        val prefix = role.keyPrefix
+        prefs[historyPrefKey(prefix)] = RoleModelHistory.encode(history)
         val provider = selection.provider
-        if (provider != null) prefs[providerPrefKey(role)] = provider.id
-        else prefs.remove(providerPrefKey(role))
+        if (provider != null) prefs[providerPrefKey(prefix)] = provider.id
+        else prefs.remove(providerPrefKey(prefix))
         selection.normalizedModelId?.takeIf { provider != null }?.let {
-            prefs[modelPrefKey(role)] = it
-        } ?: prefs.remove(modelPrefKey(role))
+            prefs[modelPrefKey(prefix)] = it
+        } ?: prefs.remove(modelPrefKey(prefix))
         val customId = selection.normalizedCustomProviderId
         if (customId != null && customId != CustomProviderProfile.DEFAULT_ID) {
-            prefs[customProviderIdPrefKey(role)] = customId
-        } else prefs.remove(customProviderIdPrefKey(role))
+            prefs[customProviderIdPrefKey(prefix)] = customId
+        } else prefs.remove(customProviderIdPrefKey(prefix))
         if (selection.isComplete && selection.reasoningEffort != ModelReasoningEffort.DEFAULT) {
-            prefs[reasoningEffortPrefKey(role)] = selection.reasoningEffort.id
+            prefs[reasoningEffortPrefKey(prefix)] = selection.reasoningEffort.id
         } else {
-            prefs.remove(reasoningEffortPrefKey(role))
+            prefs.remove(reasoningEffortPrefKey(prefix))
         }
         val meta = selection.modelMetadata?.takeIf { selection.isComplete }
-        meta?.contextLength?.takeIf { it > 0 }?.let { prefs[metaContextLengthPrefKey(role)] = it }
-            ?: prefs.remove(metaContextLengthPrefKey(role))
-        meta?.supportsVision?.let { prefs[metaVisionPrefKey(role)] = it }
-            ?: prefs.remove(metaVisionPrefKey(role))
-        meta?.supportsTools?.let { prefs[metaToolsPrefKey(role)] = it }
-            ?: prefs.remove(metaToolsPrefKey(role))
-        meta?.supportsReasoning?.let { prefs[metaReasoningPrefKey(role)] = it }
-            ?: prefs.remove(metaReasoningPrefKey(role))
+        meta?.contextLength?.takeIf { it > 0 }?.let { prefs[metaContextLengthPrefKey(prefix)] = it }
+            ?: prefs.remove(metaContextLengthPrefKey(prefix))
+        meta?.supportsVision?.let { prefs[metaVisionPrefKey(prefix)] = it }
+            ?: prefs.remove(metaVisionPrefKey(prefix))
+        meta?.supportsTools?.let { prefs[metaToolsPrefKey(prefix)] = it }
+            ?: prefs.remove(metaToolsPrefKey(prefix))
+        meta?.supportsReasoning?.let { prefs[metaReasoningPrefKey(prefix)] = it }
+            ?: prefs.remove(metaReasoningPrefKey(prefix))
+        role.legacyKeyPrefixes.forEach { legacyPrefix ->
+            removePrefixKeys(prefs, legacyPrefix)
+        }
     }
 
     suspend fun clearAll() {
@@ -379,50 +384,84 @@ object ModelConfigRepository {
                 prefs.remove(groupsKey)
                 prefs.remove(activeGroupKey)
                 ModelRole.entries.forEach { role ->
-                    prefs.remove(providerPrefKey(role))
-                    prefs.remove(modelPrefKey(role))
-                    prefs.remove(customProviderIdPrefKey(role))
-                    prefs.remove(reasoningEffortPrefKey(role))
-                    prefs.remove(historyPrefKey(role))
-                    prefs.remove(metaContextLengthPrefKey(role))
-                    prefs.remove(metaVisionPrefKey(role))
-                    prefs.remove(metaToolsPrefKey(role))
-                    prefs.remove(metaReasoningPrefKey(role))
+                    role.allKeyPrefixes.forEach { prefix ->
+                        removePrefixKeys(prefs, prefix)
+                    }
                 }
             }
         }
     }
 
+    private fun removePrefixKeys(prefs: MutablePreferences, prefix: String) {
+        prefs.remove(providerPrefKey(prefix))
+        prefs.remove(modelPrefKey(prefix))
+        prefs.remove(customProviderIdPrefKey(prefix))
+        prefs.remove(reasoningEffortPrefKey(prefix))
+        prefs.remove(historyPrefKey(prefix))
+        prefs.remove(metaContextLengthPrefKey(prefix))
+        prefs.remove(metaVisionPrefKey(prefix))
+        prefs.remove(metaToolsPrefKey(prefix))
+        prefs.remove(metaReasoningPrefKey(prefix))
+    }
+
+    internal fun readHistoryFromPreferences(
+        prefs: Preferences,
+        role: ModelRole,
+    ): List<RoleModelSelection> {
+        return role.allKeyPrefixes
+            .flatMap { prefix -> RoleModelHistory.decode(prefs[historyPrefKey(prefix)]) }
+            .distinctBy { it.providerCacheKey to it.normalizedModelId }
+    }
+
     internal fun readConfigsFromPreferences(prefs: Preferences): Map<ModelRole, RoleModelSelection> {
         return ModelRole.entries.associateWith { role ->
-            val rawProvider = prefs[providerPrefKey(role)]
-            val provider = rawProvider?.let { id ->
-                LlmProvider.entries.firstOrNull { it.id == id }
-            }
-            val modelId = prefs[modelPrefKey(role)]?.trim()?.takeIf { it.isNotEmpty() }
-            if (provider != null) {
-                val customProviderId = if (provider == LlmProvider.CUSTOM) {
-                    prefs[customProviderIdPrefKey(role)]?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: CustomProviderProfile.DEFAULT_ID
-                } else {
-                    null
-                }
-                val meta = LlmModelMetadata(
-                    contextLength = prefs[metaContextLengthPrefKey(role)]?.takeIf { it > 0L },
-                    supportsVision = prefs[metaVisionPrefKey(role)],
-                    supportsTools = prefs[metaToolsPrefKey(role)],
-                    supportsReasoning = prefs[metaReasoningPrefKey(role)],
-                ).takeUnless { it.isEmpty }
-                RoleModelSelection(
-                    provider = provider,
-                    modelId = modelId,
-                    customProviderId = customProviderId,
-                    modelMetadata = meta,
-                    reasoningEffort = ModelReasoningEffort.fromId(prefs[reasoningEffortPrefKey(role)]),
-                )
+            readRoleConfigFromPreferences(prefs, role)
+        }
+    }
+
+    private fun readRoleConfigFromPreferences(
+        prefs: Preferences,
+        role: ModelRole,
+    ): RoleModelSelection {
+        val candidates = role.allKeyPrefixes.map { prefix ->
+            readSelectionForPrefix(prefs, prefix)
+        }
+        return candidates.firstOrNull { it.isComplete }
+            ?: candidates.firstOrNull { it.provider != null }
+            ?: RoleModelSelection()
+    }
+
+    private fun readSelectionForPrefix(
+        prefs: Preferences,
+        prefix: String,
+    ): RoleModelSelection {
+        val rawProvider = prefs[providerPrefKey(prefix)]
+        val provider = rawProvider?.let { id ->
+            LlmProvider.entries.firstOrNull { it.id == id }
+        }
+        val modelId = prefs[modelPrefKey(prefix)]?.trim()?.takeIf { it.isNotEmpty() }
+        return if (provider != null) {
+            val customProviderId = if (provider == LlmProvider.CUSTOM) {
+                prefs[customProviderIdPrefKey(prefix)]?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: CustomProviderProfile.DEFAULT_ID
             } else {
-                RoleModelSelection()
+                null
             }
+            val meta = LlmModelMetadata(
+                contextLength = prefs[metaContextLengthPrefKey(prefix)]?.takeIf { it > 0L },
+                supportsVision = prefs[metaVisionPrefKey(prefix)],
+                supportsTools = prefs[metaToolsPrefKey(prefix)],
+                supportsReasoning = prefs[metaReasoningPrefKey(prefix)],
+            ).takeUnless { it.isEmpty }
+            RoleModelSelection(
+                provider = provider,
+                modelId = modelId,
+                customProviderId = customProviderId,
+                modelMetadata = meta,
+                reasoningEffort = ModelReasoningEffort.fromId(prefs[reasoningEffortPrefKey(prefix)]),
+            )
+        } else {
+            RoleModelSelection()
         }
     }
 
@@ -474,14 +513,14 @@ object ModelConfigRepository {
         }
     }
 
-    private fun providerPrefKey(role: ModelRole) =
-        stringPreferencesKey("${role.keyPrefix}_provider")
+    private fun providerPrefKey(prefix: String) =
+        stringPreferencesKey("${prefix}_provider")
 
-    private fun modelPrefKey(role: ModelRole) =
-        stringPreferencesKey("${role.keyPrefix}_model")
+    private fun modelPrefKey(prefix: String) =
+        stringPreferencesKey("${prefix}_model")
 
-    private fun customProviderIdPrefKey(role: ModelRole) =
-        stringPreferencesKey("${role.keyPrefix}_custom_provider_id")
+    private fun customProviderIdPrefKey(prefix: String) =
+        stringPreferencesKey("${prefix}_custom_provider_id")
 
     private val groupsKey = stringPreferencesKey("model_groups_json")
     private val activeGroupKey = stringPreferencesKey("active_model_group_id")
@@ -496,23 +535,23 @@ object ModelConfigRepository {
         LlmProvider.CUSTOM,
     )
 
-    private fun historyPrefKey(role: ModelRole) =
-        stringPreferencesKey("${role.keyPrefix}_selection_history")
+    private fun historyPrefKey(prefix: String) =
+        stringPreferencesKey("${prefix}_selection_history")
 
-    private fun reasoningEffortPrefKey(role: ModelRole) =
-        stringPreferencesKey("${role.keyPrefix}_reasoning_effort")
+    private fun reasoningEffortPrefKey(prefix: String) =
+        stringPreferencesKey("${prefix}_reasoning_effort")
 
-    private fun metaContextLengthPrefKey(role: ModelRole) =
-        longPreferencesKey("${role.keyPrefix}_meta_context_length")
+    private fun metaContextLengthPrefKey(prefix: String) =
+        longPreferencesKey("${prefix}_meta_context_length")
 
-    private fun metaVisionPrefKey(role: ModelRole) =
-        booleanPreferencesKey("${role.keyPrefix}_meta_vision")
+    private fun metaVisionPrefKey(prefix: String) =
+        booleanPreferencesKey("${prefix}_meta_vision")
 
-    private fun metaToolsPrefKey(role: ModelRole) =
-        booleanPreferencesKey("${role.keyPrefix}_meta_tools")
+    private fun metaToolsPrefKey(prefix: String) =
+        booleanPreferencesKey("${prefix}_meta_tools")
 
-    private fun metaReasoningPrefKey(role: ModelRole) =
-        booleanPreferencesKey("${role.keyPrefix}_meta_reasoning")
+    private fun metaReasoningPrefKey(prefix: String) =
+        booleanPreferencesKey("${prefix}_meta_reasoning")
 
     private fun customBaseUrlKey() =
         stringPreferencesKey("custom_provider_base_url")

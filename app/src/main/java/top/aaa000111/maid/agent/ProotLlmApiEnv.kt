@@ -127,10 +127,8 @@ object ProotLlmApiEnvResolver {
     private val VALID_ENV_VAR_NAME_REGEX = Regex("^[A-Za-z_][A-Za-z0-9_]*$")
 
     private val ROLE_DEFAULT_PRIORITY: List<ModelRole> = listOf(
-        ModelRole.COMPLEX_PLANNING,
-        ModelRole.FAST_CHEAP,
-        ModelRole.COMPLEX_VISION,
-        ModelRole.FAST_VISION,
+        ModelRole.MAIN,
+        ModelRole.VISION,
     )
 
     internal fun providerSpec(provider: LlmProvider): LlmProviderEnvSpec? =
@@ -415,9 +413,10 @@ object ProotLlmApiEnvResolver {
 
     private fun matchRole(raw: String): ModelRole? {
         val normalized = raw.trim().lowercase().replace("-", "_")
-        return ModelRole.entries.firstOrNull {
-            it.keyPrefix.equals(normalized, ignoreCase = true) ||
-                it.name.equals(normalized, ignoreCase = true)
+        return ModelRole.entries.firstOrNull { role ->
+            role.keyPrefix.equals(normalized, ignoreCase = true) ||
+                role.name.equals(normalized, ignoreCase = true) ||
+                role.legacyKeyPrefixes.any { it.equals(normalized, ignoreCase = true) }
         }
     }
 }

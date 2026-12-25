@@ -549,19 +549,11 @@ class PlannerAgentTest {
     @Test
     fun buildEffectiveSystemPrompt_tellsPlannerConfiguredModelsAndProhibitsRequestingOwnedCapabilities() {
         val configuredModels = mapOf(
-            ModelRole.FAST_CHEAP to RoleModelSelection(
-                provider = LlmProvider.OPENAI,
-                modelId = "gpt-4o-mini",
-            ),
-            ModelRole.COMPLEX_PLANNING to RoleModelSelection(
+            ModelRole.MAIN to RoleModelSelection(
                 provider = LlmProvider.ANTHROPIC,
                 modelId = "claude-3-7-sonnet",
             ),
-            ModelRole.FAST_VISION to RoleModelSelection(
-                provider = LlmProvider.GEMINI,
-                modelId = "gemini-2.0-flash",
-            ),
-            ModelRole.COMPLEX_VISION to RoleModelSelection(
+            ModelRole.VISION to RoleModelSelection(
                 provider = LlmProvider.OPENROUTER,
                 modelId = "google/gemini-2.5-pro",
             ),
@@ -590,10 +582,8 @@ class PlannerAgentTest {
         // 1. 验证模型角色与当前执行模型声明
         assertTrue(systemPrompt.contains("[当前已配置的模型与运行时角色能力说明]"))
         assertTrue(systemPrompt.contains("当前规划者执行模型：gpt-5（服务商：ANTHROPIC）"))
-        assertTrue(systemPrompt.contains("快速廉价应答模型 (FAST_CHEAP)：OPENAI -> gpt-4o-mini"))
-        assertTrue(systemPrompt.contains("复杂规划模型 (COMPLEX_PLANNING)：ANTHROPIC -> claude-3-7-sonnet"))
-        assertTrue(systemPrompt.contains("快速视觉模型 (FAST_VISION)：GEMINI -> gemini-2.0-flash"))
-        assertTrue(systemPrompt.contains("复杂视觉模型 (COMPLEX_VISION)：OPENROUTER -> google/gemini-2.5-pro"))
+        assertTrue(systemPrompt.contains("普通模型 (MAIN)：ANTHROPIC -> claude-3-7-sonnet"))
+        assertTrue(systemPrompt.contains("视觉模型 (VISION)：OPENROUTER -> google/gemini-2.5-pro"))
 
         // 2. 验证严禁申请已拥有能力的指引
         assertTrue(systemPrompt.contains("【特别重要原则：严禁重复申请已拥有的能力】"))

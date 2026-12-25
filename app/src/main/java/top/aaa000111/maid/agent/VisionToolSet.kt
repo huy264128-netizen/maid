@@ -26,9 +26,10 @@ import java.net.URI
 import java.util.Base64
 
 /**
- * 视觉理解工具集：基于已配置的快速视觉模型（[ModelRole.FAST_VISION]）对图片（通过附件 `id` 或 URI）进行识别与问答。
+ * 视觉理解工具集：基于已配置的视觉模型（[ModelRole.VISION]）对图片（通过附件 `id` 或 URI）进行识别与问答。
  *
- * 当 `FAST_CHEAP` 与 `FAST_VISION` 指向同一个模型时，[ChatAgent] 会自动跳过此工具并直接向对话模型传入图片输入。
+ * 当普通模型（[ModelRole.MAIN]）与视觉模型（[ModelRole.VISION]）指向同一个模型时，
+ * 上层 Agent 会自动跳过此工具并直接向普通模型传入图片输入。
  */
 class VisionToolSet(
     private val visionBindingProvider: (suspend () -> ChatModelBinding)? = null,
@@ -39,7 +40,7 @@ class VisionToolSet(
 
     @Tool
     @LLMDescription(
-        "Analyze an image using the configured fast vision model and answer a question or describe its contents. " +
+        "Analyze an image using the configured vision model and answer a question or describe its contents. " +
             "Pass the image attachment ID (e.g. 'img_1') from the session attachment pool, or a content://, file://, http(s)://, data:image/... URI or local file path.",
     )
     suspend fun analyzeImage(
@@ -74,10 +75,10 @@ class VisionToolSet(
     private suspend fun analyzeAttachment(attachment: Attachment.Image, question: String): String {
         val binding = runCatching {
             visionBindingProvider?.invoke()
-                ?: ChatAgent.resolveDefaultModelBinding(listOf(ModelRole.FAST_VISION))
+                ?: ChatAgent.resolveDefaultModelBinding(listOf(ModelRole.VISION))
         }.getOrElse { error ->
             if (error is CancellationException) throw error
-            return "快速视觉模型不可用：${error.message ?: "尚未配置快速视觉模型或对应 API Key"}"
+            return "视觉模型不可用：${error.message ?: "尚未配置视觉模型或对应 API Key"}"
         }
 
         val effectiveQuestion = question.trim().ifEmpty { DEFAULT_VISION_QUESTION }
@@ -100,13 +101,13 @@ class VisionToolSet(
             )
         }.getOrElse { error ->
             if (error is CancellationException) throw error
-            return "调用快速视觉模型失败：${error.message ?: "未知错误"}"
+            return "调用视觉模型失败：${error.message ?: "未知错误"}"
         }
 
         val answer = responses
             .mapNotNull { it.content.trim().takeIf(String::isNotEmpty) }
             .joinToString("\n")
-        return answer.ifEmpty { "快速视觉模型未返回有效描述。" }
+        return answer.ifEmpty { "视觉模型未返回有效描述。" }
     }
 
     companion object {

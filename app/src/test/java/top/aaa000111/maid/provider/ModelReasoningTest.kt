@@ -115,15 +115,15 @@ class ModelReasoningTest {
         val delegate = RecordingExecutor()
         var primaryReady = true
         val configs = mapOf(
-            ModelRole.COMPLEX_PLANNING to RoleModelSelection(
+            ModelRole.MAIN to RoleModelSelection(
                 LlmProvider.OPENAI, "same-model", reasoningEffort = ModelReasoningEffort.HIGH,
             ),
-            ModelRole.FAST_CHEAP to RoleModelSelection(
+            ModelRole.VISION to RoleModelSelection(
                 LlmProvider.CUSTOM, "same-model", reasoningEffort = ModelReasoningEffort.LOW,
             ),
         )
         suspend fun resolve() = AppRuntime.resolveModelBinding(
-            listOf(ModelRole.COMPLEX_PLANNING, ModelRole.FAST_CHEAP),
+            listOf(ModelRole.MAIN, ModelRole.VISION),
             configsLoader = { configs },
             availabilityChecker = { provider, _ ->
                 if (provider == LlmProvider.OPENAI && !primaryReady) {
@@ -145,7 +145,7 @@ class ModelReasoningTest {
         assertTrue(delegate.prompts.all { it.params.additionalProperties?.get("custom_flag") == JsonPrimitive(true) })
         assertEquals(0.2, testPrompt.params.temperature)
         assertNull(testPrompt.params.additionalProperties?.get("reasoning_effort"))
-        assertSame(delegate, AppRuntime.getCachedRoleExecutor(ModelRole.FAST_CHEAP)?.executor)
+        assertSame(delegate, AppRuntime.getCachedRoleExecutor(ModelRole.VISION)?.executor)
     }
 
     @Test
