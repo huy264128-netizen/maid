@@ -32,6 +32,10 @@ data class AgentLoopUiSnapshot(
     val legacyTurnId: String? = null,
     // Only the provider's public summary, removed on text, cancellation and completion.
     val summary: String = "",
+    val canRetry: Boolean = false,
+    val resumePending: Boolean = false,
+    val activeAsyncTasks: Int = 0,
+    val readyAsyncTasks: Int = 0,
 ) {
     val isRunning: Boolean
         get() = when (phase) {
@@ -74,6 +78,10 @@ fun AgentSnapshot.toUiSnapshot(sessionId: String): AgentLoopUiSnapshot {
             AgentLoopUiPhase.WaitingTools, AgentLoopUiPhase.Yielding -> pendingTools.coerceAtLeast(0)
             else -> 0
         },
+        canRetry = canRetry && status == AgentLoopUiPhase.Idle,
+        resumePending = resumePending && status == AgentLoopUiPhase.Idle,
+        activeAsyncTasks = activeAsyncTasks.coerceAtLeast(0),
+        readyAsyncTasks = readyAsyncTasks.coerceAtLeast(0),
     )
 }
 
@@ -86,6 +94,7 @@ fun AgentOutcome.toUiSnapshot(sessionId: String): AgentLoopUiSnapshot = AgentLoo
         is AgentOutcome.Failed -> AgentLoopUiPhase.Failed
         is AgentOutcome.ModelCancelled, is AgentOutcome.UserCancelled -> AgentLoopUiPhase.Cancelled
     },
+    canRetry = (this as? AgentOutcome.Failed)?.canRetry ?: false,
 )
 
 /** A saved run is historical. Restoring it never shows a live job or enables Stop. */
@@ -95,4 +104,6 @@ fun AgentSessionSnapshot.restoredUiSnapshot(): AgentLoopUiSnapshot = AgentLoopUi
         SnapshotRunStatus.IDLE -> AgentLoopUiPhase.Idle
         SnapshotRunStatus.RUNNING, SnapshotRunStatus.INTERRUPTED -> AgentLoopUiPhase.Interrupted
     },
+    resumePending = resumePending,
+    readyAsyncTasks = readyTasks.size,
 )

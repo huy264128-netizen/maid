@@ -31,13 +31,11 @@ internal class ChatContextOverflowException(
  * 裁剪结果只传给本次模型请求，不回写会话，也不作为下一轮历史。
  */
 internal object ChatContextBuilder {
-    /** 复用模型适配层对本轮输入、工具批次和有效生成参数的转换。 */
+    /** 复用模型适配层对本轮输入、工具批次、动态工具集和有效生成参数的转换。 */
     fun build(input: ModelInput, request: ModelRequest, model: LLModel): ChatContextResult {
-        val prompt = input.promptFor(request)
-        // ModelInput 在历史后追加一次真实输入，后续 ToolExchange 中没有 User。
-        // 即使恢复的历史以 readImage 结果结尾，也不能误把新上传的图片归入旧批次。
-        val currentUserIndex = prompt.messages.indexOfLast { it is Message.User }
-        return fit(prompt, model, input.tools, currentUserIndex)
+        val (prompt, currentUserIndex) = input.promptWithUserIndex(request)
+        val activeTools = input.effectiveTools(request)
+        return fit(prompt, model, activeTools, currentUserIndex)
     }
 
     /**

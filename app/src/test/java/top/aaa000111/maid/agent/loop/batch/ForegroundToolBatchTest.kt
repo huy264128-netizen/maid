@@ -88,7 +88,7 @@ class ForegroundToolBatchTest {
         val firstRound = requests.first().round
         val nextRound = AgentRound(firstRound.runId, 2)
         val expected = ToolExchange(firstRound, output, listOf(ToolResult("z", "5"), ToolResult("a", untrusted)))
-        assertEquals(AgentOutcome.Completed(nextRound, "5"), result)
+        assertEquals(AgentOutcome.Completed(nextRound, "5", listOf(expected)), result)
         assertEquals(ModelRequest(nextRound, input, listOf(expected)), requests.last())
 
         val messages = ModelInput().promptFor(requests.last()).messages

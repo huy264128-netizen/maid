@@ -29,6 +29,19 @@ object AgentSnapshotCodec {
             put("tasks", JsonArray(saved.tasks.map { it.toJson() }))
             put("attachmentIds", saved.attachmentIds.toJson())
             saved.model?.let { put("model", it.toJson()) }
+            if (saved.readyTasks.isNotEmpty()) {
+                put("readyTasks", JsonArray(saved.readyTasks.map { it.toJson() }))
+            }
+            if (saved.resumePending) {
+                put("resumePending", true)
+            }
+            if (saved.toolRounds > 0) {
+                put("toolRounds", saved.toolRounds)
+            }
+            saved.maxToolRounds?.let { put("maxToolRounds", it) }
+            if (saved.canRetry) {
+                put("canRetry", true)
+            }
         }
     }
 
@@ -50,6 +63,11 @@ object AgentSnapshotCodec {
                 attachmentIds = root.attachmentIds(),
                 status = root.optionalString("status")?.let { SnapshotRunStatus.valueOf(it.uppercase()) }
                     ?: SnapshotRunStatus.IDLE,
+                readyTasks = root.optional("readyTasks")?.jsonArray.orEmpty().map { it.jsonObject.toReadyTask() },
+                resumePending = root.optional("resumePending")?.literal()?.toBooleanStrict() ?: false,
+                toolRounds = root.optional("toolRounds")?.literal()?.toInt() ?: 0,
+                maxToolRounds = root.optional("maxToolRounds")?.literal()?.toInt(),
+                canRetry = root.optional("canRetry")?.literal()?.toBooleanStrict() ?: false,
             ).forRestore(expectedSessionId)
         } catch (_: IllegalArgumentException) {
             null
@@ -113,6 +131,24 @@ object AgentSnapshotCodec {
         call = requireNotNull(get("call")).jsonObject.toCall(),
         status = optionalString("status")?.let { SnapshotTaskStatus.valueOf(it.uppercase()) }
             ?: SnapshotTaskStatus.INTERRUPTED,
+    )
+
+    private fun SnapshotReadyTask.toJson() = buildJsonObject {
+        put("sessionId", sessionId)
+        put("taskId", taskId)
+        put("call", call.toJson())
+        put("resultText", resultText)
+        if (isError) put("isError", true)
+        if (interrupted) put("interrupted", true)
+    }
+
+    private fun JsonObject.toReadyTask() = SnapshotReadyTask(
+        sessionId = string("sessionId"),
+        taskId = string("taskId"),
+        call = requireNotNull(get("call")).jsonObject.toCall(),
+        resultText = optionalString("resultText").orEmpty(),
+        isError = optional("isError")?.literal()?.toBooleanStrict() ?: false,
+        interrupted = optional("interrupted")?.literal()?.toBooleanStrict() ?: false,
     )
 
     private fun SnapshotModelOptions.toJson() = buildJsonObject {

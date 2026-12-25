@@ -20,7 +20,13 @@ import java.util.UUID
 class ModelProviderException internal constructor(val kind: Kind) : IllegalStateException(kind.name) {
     enum class Kind {
         InvalidRequest, ContextLengthExceeded, InvalidResponse, IncompleteStream, Timeout, Network,
-        Authentication, PermissionDenied, RateLimit, Server, Provider,
+        Authentication, PermissionDenied, RateLimit, Server, Provider;
+
+        val isTransient: Boolean
+            get() = when (this) {
+                Network, Timeout, RateLimit, Server -> true
+                else -> false
+            }
     }
 }
 

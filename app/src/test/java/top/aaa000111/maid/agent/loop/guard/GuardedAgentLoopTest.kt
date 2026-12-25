@@ -60,7 +60,9 @@ class GuardedAgentLoopTest {
             val loop = AgentLoop(provider, guard, maxToolRounds = 2)
             val outcome = loop.run(input)
             guard.revoke(outcome.round)
-            assertEquals(AgentOutcome.Completed(outcome.round, "done"), outcome)
+            val completed = outcome as AgentOutcome.Completed
+            assertEquals("done", completed.text)
+            assertEquals(2, completed.exchanges.size)
             assertEquals(3, prompts.size)
             val first = prompts[1].exchanges.single().results
             assertEquals(listOf("first", "legacy", "forged"), first.map { it.callId })
