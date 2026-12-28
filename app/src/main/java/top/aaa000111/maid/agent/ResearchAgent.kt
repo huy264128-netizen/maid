@@ -426,7 +426,7 @@ class ResearchInternalToolSet(
  * 1. 负责拆解调研问题、按领域调用分类搜索工具与页面阅读工具（[readWebPage] / [readRawPage]），
  *    交叉验证并输出结构化、带来源引用的结论；
  * 2. 模型绑定使用 [ModelRole.MAIN]；
- * 3. 可通过 [asToolRegistry] 作为 `executeResearchTask` 工具挂载给 [PlannerAgent] 与 [ChatAgent]。
+ * 3. 可通过 [asToolRegistry] 作为 `executeResearchTask` 工具直接挂载给 [ChatAgent]。
  */
 class ResearchAgent(
     private val modelRoles: List<ModelRole> = DEFAULT_MODEL_ROLES,

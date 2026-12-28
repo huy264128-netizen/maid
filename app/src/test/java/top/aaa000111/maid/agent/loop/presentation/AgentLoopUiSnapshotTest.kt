@@ -213,7 +213,7 @@ class AgentLoopUiSnapshotTest {
     }
 
     @Test
-    fun onlyCurrentTurnCardsRemainActiveAcrossQueuedPlannerInput() {
+    fun onlyCurrentTurnCardsRemainActiveDuringLiveRun() {
         val historical = ChatItem.PermissionRequestItem(
             id = "historical",
             toolsetId = "fixture",
@@ -224,13 +224,11 @@ class AgentLoopUiSnapshotTest {
         val extra = ChatItem.UserMessage(id = "extra", content = "fixture")
         val progress = ChatItem.ToolStatusItem(title = "fixture", detail = "fixture", isCompleted = false)
         val items = listOf(historical, a.items.first(), request, extra, progress)
-        val planning = ChatSessionState.Planning(queuedExternalInputCount = 1)
-        assertEquals(2..4, items.activeTurnIndices(planning, canStop = true))
-        val waitingForAnswer = ChatSessionState.WaitingAnswer(resumeState = planning)
-        assertEquals(2..4, items.activeTurnIndices(waitingForAnswer, canStop = true))
         assertEquals(4..4, items.activeTurnIndices(ChatSessionState.Chatting, canStop = true))
-        assertTrue(items.activeTurnIndices(planning, canStop = false).isEmpty())
-        assertTrue(listOf(historical).activeTurnIndices(planning, canStop = true).isEmpty())
+        val waitingForAnswer = ChatSessionState.WaitingAnswer(resumeState = ChatSessionState.Chatting)
+        assertEquals(4..4, items.activeTurnIndices(waitingForAnswer, canStop = true))
+        assertTrue(items.activeTurnIndices(ChatSessionState.Chatting, canStop = false).isEmpty())
+        assertTrue(listOf(historical).activeTurnIndices(ChatSessionState.Chatting, canStop = true).isEmpty())
     }
 
     @Test

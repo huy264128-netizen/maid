@@ -13,7 +13,7 @@ import ai.koog.prompt.streaming.StreamFrame
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -59,7 +59,20 @@ class ToolsetPermissionToolSetTest {
             prompt: Prompt,
             model: LLModel,
             tools: List<ToolDescriptor>,
-        ): Flow<StreamFrame> = emptyFlow()
+        ): Flow<StreamFrame> = flow {
+            val responses = execute(prompt, model, tools)
+            var finishReason = "stop"
+            for (resp in responses) {
+                when (resp) {
+                    is Message.Assistant -> if (resp.content.isNotEmpty()) emit(StreamFrame.Append(resp.content))
+                    is Message.Tool.Call -> {
+                        finishReason = "tool_calls"
+                        emit(StreamFrame.ToolCall(resp.id, resp.tool, resp.content))
+                    }
+                }
+            }
+            emit(StreamFrame.End(finishReason, ResponseMetaInfo.Empty))
+        }
 
         override suspend fun moderate(
             prompt: Prompt,
@@ -288,7 +301,7 @@ class ToolsetPermissionToolSetTest {
             model = testModel,
             provider = LlmProvider.OPENAI,
             enableMemory = false,
-            autoSaveMemory = false,
+            enableSubagents = false,
         )
 
         val chatDeferred = async {
@@ -362,7 +375,7 @@ class ToolsetPermissionToolSetTest {
                 model = testModel,
                 provider = LlmProvider.OPENAI,
                 enableMemory = false,
-                autoSaveMemory = false,
+                enableSubagents = false,
             )
             val reply = agent.chat(userMessage = "检查当前状态", session = session)
             assertEquals("所有所需工具已就绪，无需重复申请。", reply)

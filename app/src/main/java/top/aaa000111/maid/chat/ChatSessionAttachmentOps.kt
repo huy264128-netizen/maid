@@ -44,12 +44,6 @@ sealed interface ChatInputResult {
         val input: UserInput = UserInput(text = answer),
     ) : ChatInputResult
 
-    data class QueuedForPlanner(
-        val input: UserInput,
-        val checkpointIndex: Int,
-        val queuedCount: Int,
-    ) : ChatInputResult
-
     data class ModelReplied(
         val reply: ChatAgentReply,
     ) : ChatInputResult

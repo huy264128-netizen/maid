@@ -20,7 +20,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,7 +61,7 @@ fun ChatInputBar(
     onStopClick: () -> Unit,
     modifier: Modifier = Modifier,
     hasPendingQuestion: Boolean = false,
-    isPlanning: Boolean = false,
+    isYielding: Boolean = false,
     pendingFileUris: List<String> = emptyList(),
     pendingImageUris: List<String> = emptyList(),
     onPickImagesClick: () -> Unit = {},
@@ -74,14 +73,12 @@ fun ChatInputBar(
     personaControl: @Composable () -> Unit = {},
     voiceInput: ChatVoiceInput? = null,
     isStopping: Boolean = false,
-    taskSelected: Boolean = false,
-    onToggleTask: (() -> Unit)? = null,
 ) {
     val hasAttachments = pendingFileUris.isNotEmpty() || pendingImageUris.isNotEmpty()
     val actions = chatInputActions(
         isGenerating = isGenerating,
         isStopping = isStopping,
-        hasExternalInput = hasPendingQuestion || isPlanning,
+        hasExternalInput = hasPendingQuestion || isYielding,
         hasDraft = inputText.isNotBlank() || hasAttachments,
         isModelUpdating = isModelUpdating,
     )
@@ -175,14 +172,6 @@ fun ChatInputBar(
                         }
                     }
 
-                    if (onToggleTask != null) {
-                        FilterChip(
-                            selected = taskSelected,
-                            enabled = allowEditingAndSend,
-                            onClick = onToggleTask,
-                            label = { Text(stringResource(R.string.chat_loop_task)) },
-                        )
-                    }
                     Row(
                         modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
@@ -193,15 +182,6 @@ fun ChatInputBar(
                     }
                 }
 
-                if (taskSelected || (onToggleTask != null && hasAttachments)) {
-                    Text(
-                        text = stringResource(
-                            if (taskSelected) R.string.chat_loop_task_hint else R.string.chat_loop_attachments_hint,
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (taskSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
                 // 主输入区 + 发送/停止按钮
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -227,8 +207,7 @@ fun ChatInputBar(
                                 text = stringResource(
                                     when {
                                         hasPendingQuestion -> R.string.chat_input_placeholder_question
-                                        isPlanning -> R.string.chat_input_placeholder_planning
-                                        taskSelected -> R.string.chat_loop_task_placeholder
+                                        isYielding -> R.string.chat_input_placeholder_yielding
                                         else -> R.string.chat_input_placeholder
                                     },
                                 ),
@@ -246,7 +225,7 @@ fun ChatInputBar(
                         ),
                     )
 
-                    // An answer or planner update can be sent while Stop remains available.
+                    // An answer or yield-wake update can be sent while Stop remains available.
                     if (actions.showStop) {
                         val stopLabel = stringResource(
                             if (isStopping) R.string.chat_loop_cancelling else R.string.chat_loop_stop,
@@ -301,7 +280,6 @@ fun ChatInputBar(
                                         when {
                                             isRecordingVoice -> R.string.chat_voice_stop
                                             showVoiceAction -> R.string.chat_voice_start
-                                            taskSelected -> R.string.chat_loop_task_send
                                             else -> R.string.chat_send
                                         },
                                     ),

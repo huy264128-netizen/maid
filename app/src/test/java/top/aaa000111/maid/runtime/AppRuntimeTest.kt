@@ -12,12 +12,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import top.aaa000111.maid.memory.MaidMemoryManager
 import top.aaa000111.maid.provider.LlmProvider
 import top.aaa000111.maid.shizuku.ShizukuAvailability
 import top.aaa000111.maid.shizuku.ShizukuStatus
@@ -74,7 +74,7 @@ class AppRuntimeTest {
         assertEquals("top.aaa000111.maid", AppRuntime.buildInfo.packageName)
         assertEquals(ShizukuAvailability.NOT_INSTALLED, AppRuntime.shizukuStatus.value.availability)
         assertEquals(LlmProvider.OPENAI, AppRuntime.preferredProvider.value)
-        assertSame(MaidMemoryManager.memoryProvider, AppRuntime.memoryProvider)
+        assertNotNull(AppRuntime.memoryRuntime)
 
         // 两个执行器变量默认均为 null
         assertNull(AppRuntime.mainExecutor)

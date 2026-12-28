@@ -62,13 +62,15 @@ Debug APK：`app/build/outputs/apk/debug/app-debug.apk`。
 
 | 检查 | 命令 | 适用场景 |
 | --- | --- | --- |
-| JVM 单元测试 | `./gradlew :app:testDebugUnitTest` | 状态、协议解析、Agent、仓储、工具路由等逻辑 |
+| JVM 单元测试 | `./gradlew :app:testDebugUnitTest` | 状态、协议解析、AgentLoop、4 层记忆、仓储、工具路由等逻辑 |
 | 单个测试类 | `./gradlew :app:testDebugUnitTest --tests 'top.aaa000111.maid.provider.ChatGptResponsesPromptExecutorTest'` | 定位模块回归 |
+| 循环与子代理测试 | `./gradlew :app:testDebugUnitTest --tests 'top.aaa000111.maid.agent.loop.*' --tests 'top.aaa000111.maid.agent.MainAgentIntegrationTest'` | 验证事件循环、工具桥接、审批队列与自相似子代理 |
+| 4 层记忆测试 | `./gradlew :app:testDebugUnitTest --tests 'top.aaa000111.maid.memory.*'` | 验证脱敏、L0–L3 存储、版本回滚与 Dreaming 整理 |
 | Android Lint | `./gradlew :app:lintDebug` | 资源、Manifest 和 Android 静态检查 |
 | 设备端测试 | `./gradlew :app:connectedDebugAndroidTest` | 已连接兼容设备或模拟器时 |
 | 安装 Debug 包 | `./gradlew :app:installDebug` | 已连接目标设备时 |
 
-JVM 测试位于 `app/src/test/java/top/aaa000111/maid/`，覆盖 Agent、会话、权限调度、Provider、搜索、PRoot、TinyModel 等模块。优先为行为变化选择相关现有测试，使用项目已有的 fake、可注入依赖及测试初始化入口。
+JVM 测试位于 `app/src/test/java/top/aaa000111/maid/`，覆盖主智能体循环、自相似子代理、4 层记忆与 Dreaming、会话、权限调度、Provider、搜索、PRoot、TinyModel 等模块。优先为行为变化选择相关现有测试，使用项目已有的 fake、可注入依赖及测试初始化入口。
 
 设备端测试位于 `app/src/androidTest/`，现有覆盖有限。单元测试通过不能替代真实设备上的授权、截图、输入注入、GPU 推理和终端验证。
 
@@ -89,8 +91,10 @@ adb shell am instrument -w -r -e class top.aaa000111.maid.search.ProotSearXngDev
 
 ## 调试路径
 
-- **聊天无法发送**：检查 `FAST_CHEAP` 是否完整配置、服务商是否就绪，再查看 `ChatViewModel` 和 `ChatBackgroundRuntime`。
+- **聊天无法发送**：检查 `ModelRole.MAIN`（普通模型）是否完整配置、服务商是否就绪，再查看 `ChatViewModel` 和 `ChatBackgroundRuntime`。
 - **模型协议异常**：检查 `provider/` 的请求、流式事件、工具调用及推理内容处理；优先增加脱敏协议样例测试。
+- **视觉路由与看图异常**：检查 `AppRuntime.isMainModelSameAsVisionModel()` / `shouldUseDirectMultimodalVision()`、`DirectImageReadToolSet` 与 `VisionToolSet`；确认 `ModelRole.MAIN` 与 `ModelRole.VISION` 的绑定关系。
+- **记忆与 Dreaming 异常**：检查 `LyraMemoryRuntime`、`DreamConsolidator` 状态与 `filesDir/maid_memory/` 目录读写权限。
 - **设备工具不可用**：检查权限状态、工具集声明和会话授权，再查看 `AndroidToolsetDispatcher` 与 `PrivilegeBackend`。
 - **终端启动异常**：先核对设备 ABI、原生库打包和 rootfs 初始化状态，再检查 `TermuxProotRuntime`、`ProotConnection`。
 - **端侧推理异常**：检查模型文件及后端设置；`AUTO` 会按模型能力尝试 GPU 并在初始化失败时回退 CPU，强制 GPU 模式不等同于 AUTO。

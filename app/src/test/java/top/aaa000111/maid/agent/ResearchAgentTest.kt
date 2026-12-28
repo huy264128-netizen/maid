@@ -11,7 +11,7 @@ import ai.koog.prompt.message.Message
 import ai.koog.prompt.message.ResponseMetaInfo
 import ai.koog.prompt.streaming.StreamFrame
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -53,7 +53,20 @@ class ResearchAgentTest {
             prompt: Prompt,
             model: LLModel,
             tools: List<ToolDescriptor>,
-        ): Flow<StreamFrame> = emptyFlow()
+        ): Flow<StreamFrame> = flow {
+            val responses = execute(prompt, model, tools)
+            var finishReason = "stop"
+            for (resp in responses) {
+                when (resp) {
+                    is Message.Assistant -> if (resp.content.isNotEmpty()) emit(StreamFrame.Append(resp.content))
+                    is Message.Tool.Call -> {
+                        finishReason = "tool_calls"
+                        emit(StreamFrame.ToolCall(resp.id, resp.tool, resp.content))
+                    }
+                }
+            }
+            emit(StreamFrame.End(finishReason, ResponseMetaInfo.Empty))
+        }
 
         override suspend fun moderate(
             prompt: Prompt,
@@ -242,11 +255,11 @@ class ResearchAgentTest {
             pageFetcher = fetcher,
         )
 
-        val plannerExecutor = ScriptedPromptExecutor { turn, prompt, _ ->
+        val mainExecutor = ScriptedPromptExecutor { turn, prompt, _ ->
             if (turn == 1) {
                 listOf(
                     Message.Tool.Call(
-                        id = "planner_research_1",
+                        id = "main_research_1",
                         tool = "executeResearchTask",
                         content = """{"topic":"Ksoup 与 Ktor 在 Android 中的结合方式","depth":"quick"}""",
                         metaInfo = ResponseMetaInfo.Empty,
@@ -258,34 +271,28 @@ class ResearchAgentTest {
                 val researchToolResult = prompt.messages.last { it is Message.Tool.Result }
                 assertTrue(researchToolResult.content.contains("已完成多源查证"))
                 listOf(
-                    Message.Tool.Call(
-                        id = "planner_finish_1",
-                        tool = "finish",
-                        content = """{"action":"final_exit","summary":"调研并总结完毕"}""",
+                    Message.Assistant(
+                        content = "调研并总结完毕",
                         metaInfo = ResponseMetaInfo.Empty,
                     ),
                 )
             }
         }
 
-        val planner = PlannerAgent(
-            promptExecutor = plannerExecutor,
+        val chatAgent = ChatAgent(
+            promptExecutor = mainExecutor,
             model = testModel,
             researchAgent = researchAgent,
             visionToolSet = null,
+            enableMemory = false,
+            enableSubagents = false,
         )
 
-        val controlToolSet = PlannerControlToolSet(
-            memory = PlannerLifecycleMemory(goal = "调研 Ksoup 与 Ktor"),
-        )
-        val outcome = planner.runCheckpoint(
-            promptText = "请先调研 Ksoup 和 Ktor 在 Android 上的最佳实践。",
-            controlToolSet = controlToolSet,
-        )
+        val reply = chatAgent.chat("请先调研 Ksoup 和 Ktor 在 Android 上的最佳实践。")
 
-        assertTrue(outcome is CheckpointOutcome.FinalExit)
-        assertTrue(plannerExecutor.capturedToolNames.first().contains("executeResearchTask"))
-        val systemPrompt = plannerExecutor.capturedPrompts.first().messages.first().content
+        assertEquals("调研并总结完毕", reply)
+        assertTrue(mainExecutor.capturedToolNames.first().contains("executeResearchTask"))
+        val systemPrompt = mainExecutor.capturedPrompts.first().messages.first().content
         assertTrue(systemPrompt.contains("executeResearchTask"))
     }
 }

@@ -135,10 +135,9 @@ data class SettingsModelActions(
 data class SettingsAgentAndPersonaActions(
     val onToggleVoiceCleanup: (Boolean) -> Unit = {},
     val onToggleCrossChatMemory: (Boolean) -> Unit = {},
+    val onTriggerMemoryDreamNow: () -> Unit = {},
     val onSelectModelOutputDisplayMode: (ModelOutputDisplayMode) -> Unit = {},
     val onChatStepInputChanged: (String) -> Unit = {},
-    val onPlannerStepInputChanged: (String) -> Unit = {},
-    val onPlannerCheckpointInputChanged: (String) -> Unit = {},
     val onDeviceActionStepInputChanged: (String) -> Unit = {},
     val onSaveAgentStepConfigs: () -> Unit = {},
     val onResetAgentStepConfigs: () -> Unit = {},
@@ -328,10 +327,9 @@ fun SettingsScreen(
     val agentAndPersonaActions = SettingsAgentAndPersonaActions(
         onToggleVoiceCleanup = viewModel::setVoiceCleanupEnabled,
         onToggleCrossChatMemory = viewModel::setCrossChatMemoryEnabled,
+        onTriggerMemoryDreamNow = viewModel::triggerMemoryDreamNow,
         onSelectModelOutputDisplayMode = viewModel::setModelOutputDisplayMode,
         onChatStepInputChanged = viewModel::onChatStepInputChanged,
-        onPlannerStepInputChanged = viewModel::onPlannerStepInputChanged,
-        onPlannerCheckpointInputChanged = viewModel::onPlannerCheckpointInputChanged,
         onDeviceActionStepInputChanged = viewModel::onDeviceActionStepInputChanged,
         onSaveAgentStepConfigs = viewModel::saveAgentStepConfigs,
         onResetAgentStepConfigs = viewModel::resetAgentStepConfigs,
@@ -558,10 +556,9 @@ fun SettingsScreenContent(
                         uiState = uiState,
                         contentPadding = innerPadding,
                         onChatStepInputChanged = agentAndPersonaActions.onChatStepInputChanged,
-                        onPlannerStepInputChanged = agentAndPersonaActions.onPlannerStepInputChanged,
-                        onPlannerCheckpointInputChanged = agentAndPersonaActions.onPlannerCheckpointInputChanged,
                         onDeviceActionStepInputChanged = agentAndPersonaActions.onDeviceActionStepInputChanged,
                         onToggleCrossChatMemory = agentAndPersonaActions.onToggleCrossChatMemory,
+                        onTriggerMemoryDreamNow = agentAndPersonaActions.onTriggerMemoryDreamNow,
                         onSaveAgentStepConfigs = agentAndPersonaActions.onSaveAgentStepConfigs,
                         onResetAgentStepConfigs = agentAndPersonaActions.onResetAgentStepConfigs,
                     )
@@ -1089,8 +1086,6 @@ private fun SettingsHomeList(
                         stringResource(
                             R.string.settings_agent_steps_entry_summary,
                             stepConfig.chatMaxIterations,
-                            stepConfig.plannerMaxIterationsPerCheckpoint,
-                            stepConfig.plannerMaxCheckpoints,
                             stepConfig.deviceActionMaxIterations,
                         ),
                     )

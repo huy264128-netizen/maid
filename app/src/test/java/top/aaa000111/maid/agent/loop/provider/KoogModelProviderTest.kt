@@ -445,4 +445,62 @@ class KoogModelProviderTest {
             assertEquals(Kind.InvalidRequest, (event.cause as ModelProviderException).kind)
         }
     }
+
+    @Test
+    fun retryThroughKoogModelProviderReusesCommittedToolExchangeWithNewRunId() = runBlocking {
+        val prompts = mutableListOf<Prompt>()
+        var attempts = 0
+        val executor = MemoryExecutor(stream = { prompt, _, _ ->
+            prompts += prompt
+            attempts += 1
+            when (attempts) {
+                1 -> flowOf(
+                    StreamFrame.ToolCall("call-1", "echo", """{"value":"once"}"""),
+                    StreamFrame.End("tool_calls"),
+                )
+                2 -> flow {
+                    emit(StreamFrame.Append("partial"))
+                    throw IOException("transient disconnect after partial output")
+                }
+                else -> flowOf(
+                    StreamFrame.Append("recovered after tool"),
+                    StreamFrame.End("stop"),
+                )
+            }
+        })
+        val toolRuns = java.util.concurrent.atomic.AtomicInteger(0)
+        val tools = AuthorizedToolExecutor { task ->
+            toolRuns.incrementAndGet()
+            flowOf(ToolEvent.Finished(task.round, ToolResult(task.call.callId, "tool-output")))
+        }
+        val binding = ChatModelBinding(executor, model, LlmProvider.CUSTOM)
+        val context = ModelInput(tools = listOf(echo))
+        val loop = AgentLoop(
+            provider = KoogModelProvider(binding, context),
+            tools = tools,
+            maxToolRounds = 2,
+        )
+        try {
+            val failed = withTimeout(5_000) { loop.run(request.input) } as AgentOutcome.Failed
+            assertTrue(failed.canRetry)
+            assertTrue(loop.canRetry)
+            assertEquals(1, toolRuns.get())
+            assertEquals(1, failed.exchanges.size)
+
+            val retried = withTimeout(5_000) { loop.retry() } as AgentOutcome.Completed
+            assertEquals("recovered after tool", retried.text)
+            assertEquals(1, toolRuns.get())
+            assertEquals(3, prompts.size)
+            assertTrue(retried.round.runId != failed.round.runId)
+            assertEquals(2L, retried.round.roundId)
+
+            val retryPromptMessages = prompts.last().messages
+            val replayedCall = retryPromptMessages.filterIsInstance<Message.Tool.Call>().single()
+            val replayedResult = retryPromptMessages.filterIsInstance<Message.Tool.Result>().single()
+            assertEquals("call-1", replayedCall.id)
+            assertEquals("tool-output", replayedResult.content)
+        } finally {
+            loop.close()
+        }
+    }
 }

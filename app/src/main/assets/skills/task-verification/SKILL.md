@@ -21,7 +21,7 @@ negative_triggers:
   - 编写测试用例
   - 写一段验证代码
 tags: [verification, troubleshooting, checklist]
-agents: [CHAT, PLANNER, DEVICE, LINUX, RESEARCH, BROWSER]
+agents: [CHAT, DEVICE, LINUX, RESEARCH, BROWSER]
 ---
 
 # 任务结果验证

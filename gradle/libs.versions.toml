@@ -37,7 +37,6 @@ dhizuku-api = { group = "io.github.iamr0s", name = "Dhizuku-API", version.ref = 
 tink-android = { group = "com.google.crypto.tink", name = "tink-android", version.ref = "tink" }
 androidx-datastore-preferences = { group = "androidx.datastore", name = "datastore-preferences", version.ref = "datastore" }
 koog = { group = "com.github.JetBrains.koog", name = "agents-core-jvm", version = "main-SNAPSHOT" }
-agents-features-memory = { group = "com.github.JetBrains.koog", name = "agents-features-memory-jvm", version = "main-SNAPSHOT" }
 prompt-executor-llms-all = { group = "com.github.JetBrains.koog", name = "prompt-executor-llms-all-jvm", version = "main-SNAPSHOT" }
 androidx-activity-ktx = { group = "androidx.activity", name = "activity-ktx", version.ref = "activityKtx" }
 androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityKtx" }

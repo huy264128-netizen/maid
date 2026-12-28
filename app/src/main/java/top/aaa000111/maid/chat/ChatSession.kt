@@ -25,12 +25,16 @@ import kotlinx.coroutines.sync.withLock
 import top.aaa000111.maid.agent.ChatAgent
 import top.aaa000111.maid.agent.ChatAgentManager
 import top.aaa000111.maid.agent.loop.ConversationTurn
-import top.aaa000111.maid.agent.loop.HistoryRequest
+import top.aaa000111.maid.agent.loop.core.ToolExchange
+import top.aaa000111.maid.agent.loop.guard.ApprovalQueue
 import top.aaa000111.maid.agent.loop.persistence.AgentSessionSnapshot
 import top.aaa000111.maid.agent.loop.persistence.SnapshotRunStatus
 import top.aaa000111.maid.agent.loop.persistence.forRestore
+import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiPhase
 import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiSnapshot
 import top.aaa000111.maid.agent.loop.presentation.restoredUiSnapshot
+import top.aaa000111.maid.agent.loop.subagent.SubagentUiState
+import top.aaa000111.maid.agent.loop.tasks.RunTaskResultStore
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.androidtool.ToolsetPermissionCatalog
 import top.aaa000111.maid.androidtool.ToolsetPermissionCheckResult
@@ -85,7 +89,6 @@ class ChatSession(
         val attachments: List<SessionAttachment> = emptyList(),
         val pendingQuestions: List<Question> = emptyList(),
         val sessionState: ChatSessionState = ChatSessionState.Idle,
-        val pendingPlannerInputs: List<UserInput> = emptyList(),
         val activeToolCalls: List<String> = emptyList(),
         val agentSnapshot: AgentSessionSnapshot? = null,
     ) {
@@ -119,12 +122,6 @@ class ChatSession(
         val hasPendingQuestion: Boolean
             get() = pendingQuestions.isNotEmpty()
 
-        val isPlanning: Boolean
-            get() = sessionState.isPlanningActive()
-
-        val queuedPlannerInputCount: Int
-            get() = pendingPlannerInputs.size
-
         /**
          * 当前正在调用的最内层工具名称（包含工具名与说明），无工具执行时为 `null`。
          */
@@ -150,11 +147,6 @@ class ChatSession(
             val nextQuestionToDisplay: QueuedQuestionEntry?,
         ) : InputDispatchDecision
 
-        data class QueueForPlanner(
-            val checkpointIndex: Int,
-            val queuedCount: Int,
-        ) : InputDispatchDecision
-
         data object ForwardToChatAgent : InputDispatchDecision
     }
 
@@ -164,7 +156,6 @@ class ChatSession(
     private val pendingQuestionDisplayFlags = ArrayDeque<Boolean>()
     private val pendingPermissionRequests = LinkedHashMap<String, PendingPermissionRequestEntry>()
     private var activeChatTurnDepth: Int = 0
-    private var activePlanningState: ChatSessionState.Planning? = null
 
     @Volatile
     private var activeProvider: LlmProvider? = null
@@ -182,13 +173,24 @@ class ChatSession(
     } catch (_: IllegalArgumentException) {
         null
     }
+    internal val approvalQueue = ApprovalQueue()
+    internal val taskStore = RunTaskResultStore(sessionId = id, boundRunId = null)
+    private val _subagents = MutableStateFlow<List<SubagentUiState>>(emptyList())
+    val subagents: StateFlow<List<SubagentUiState>> = _subagents.asStateFlow()
+
     internal val loopStatus = MutableStateFlow<AgentLoopUiSnapshot?>(
-        restored?.takeUnless { it.status == SnapshotRunStatus.IDLE }?.restoredUiSnapshot(),
+        restored?.takeUnless { it.status == SnapshotRunStatus.IDLE && !it.resumePending }?.restoredUiSnapshot(),
     )
     internal val loopSnapshots = loopStatus.asStateFlow()
-    internal val historyRequest = MutableStateFlow<HistoryRequest?>(null)
+
+    internal fun updateSubagents(list: List<SubagentUiState>) {
+        _subagents.value = list
+    }
 
     init {
+        if (restored != null && restored.readyTasks.isNotEmpty()) {
+            taskStore.restoreReadyTasks(restored.readyTasks)
+        }
         val initialFilePool = mergeNormalizedUris(
             fileUriPool,
             items.flatMap { extractFileUrisFromItem(it) },
@@ -221,7 +223,6 @@ class ChatSession(
                 attachments = initialAttachments,
                 agentSnapshot = restored,
                 sessionState = ChatSessionState.Idle,
-                pendingPlannerInputs = emptyList(),
             ),
         )
     }
@@ -288,9 +289,6 @@ class ChatSession(
     val sessionState: ChatSessionState
         get() = _state.value.sessionState
 
-    val pendingPlannerInputs: List<UserInput>
-        get() = _state.value.pendingPlannerInputs
-
     val activeToolCalls: List<String>
         get() = _state.value.activeToolCalls
 
@@ -298,8 +296,6 @@ class ChatSession(
         get() = _state.value.activeToolName
 
     fun hasPendingQuestion(): Boolean = _state.value.hasPendingQuestion
-
-    fun isPlanning(): Boolean = _state.value.isPlanning
 
     fun snapshot(): Snapshot = _state.value
 
@@ -627,74 +623,6 @@ class ChatSession(
             block()
         } finally {
             endChatTurn()
-        }
-    }
-
-    /**
-     * 显式将当前会话状态机迁入 [ChatSessionState.Planning]。
-     * 规划期间外部用户输入将自动写入消息列表并暂存，待规划者进入下一个检查点时统一接收。
-     */
-    fun enterPlanning(
-        checkpointIndex: Int = 1,
-        totalCheckpoints: Int = 0,
-        currentCheckpointTitle: String = "",
-    ) {
-        synchronized(stateLock) {
-            activePlanningState = ChatSessionState.Planning(
-                checkpointIndex = checkpointIndex.coerceAtLeast(1),
-                totalCheckpoints = totalCheckpoints.coerceAtLeast(0),
-                currentCheckpointTitle = currentCheckpointTitle.trim(),
-                queuedExternalInputCount = _state.value.pendingPlannerInputs.size,
-            )
-            refreshSessionStateLocked()
-        }
-    }
-
-    /**
-     * 更新当前规划阶段的检查点进度信息。若会话当前未处于规划态则自动迁入规划态。
-     */
-    fun updatePlanningCheckpoint(
-        checkpointIndex: Int,
-        totalCheckpoints: Int,
-        currentCheckpointTitle: String = "",
-    ) {
-        synchronized(stateLock) {
-            activePlanningState = ChatSessionState.Planning(
-                checkpointIndex = checkpointIndex.coerceAtLeast(1),
-                totalCheckpoints = totalCheckpoints.coerceAtLeast(0),
-                currentCheckpointTitle = currentCheckpointTitle.trim(),
-                queuedExternalInputCount = _state.value.pendingPlannerInputs.size,
-            )
-            refreshSessionStateLocked()
-        }
-    }
-
-    /**
-     * 退出 [ChatSessionState.Planning] 状态，并按当前上下文自动回退到 [ChatSessionState.Chatting] 或 [ChatSessionState.Idle]。
-     */
-    fun exitPlanning() {
-        synchronized(stateLock) {
-            if (activePlanningState == null) return
-            activePlanningState = null
-            refreshSessionStateLocked()
-        }
-    }
-
-    /**
-     * 原子提取并清空在规划思考期间累积的全部外部用户输入，供规划者在新检查点中一并接收。
-     */
-    fun drainPendingPlannerInputs(): List<UserInput> {
-        synchronized(stateLock) {
-            val current = _state.value
-            if (current.pendingPlannerInputs.isEmpty()) return emptyList()
-            val drained = current.pendingPlannerInputs
-            val updatedWithoutQueue = current.copy(pendingPlannerInputs = emptyList())
-            val nextState = computeSessionStateLocked(updatedWithoutQueue)
-            _state.value = updatedWithoutQueue.copy(
-                updatedAtMillis = System.currentTimeMillis(),
-                sessionState = nextState,
-            )
-            return drained
         }
     }
 
@@ -1031,21 +959,12 @@ class ChatSession(
                 )
             }
 
-            is InputDispatchDecision.QueueForPlanner -> {
-                currentCoroutineContext()[TaskExecutionContext]?.recordInput("QUEUED_FOR_PLANNER", inputItem.id)
-                return ChatInputResult.QueuedForPlanner(
-                    input = normalizedInput,
-                    checkpointIndex = decision.checkpointIndex,
-                    queuedCount = decision.queuedCount,
-                )
-            }
-
             InputDispatchDecision.ForwardToChatAgent -> currentCoroutineContext()[TaskExecutionContext]?.recordInput("USER_REQUEST", inputItem.id)
         }
 
         val manager = chatManager ?: defaultChatManager
         val reply = manager.chatWithDetails(normalizedInput, this, conversation)
-        // Conversation commits the assistant item with both history messages under the turn lock.
+        // ConversationTurn commits the assistant item with full turn history under the turn lock.
         if (conversation == null && reply.content.isNotBlank()) {
             val outputItem = outputMarkdown(
                 markdown = reply.content,
@@ -1662,24 +1581,112 @@ class ChatSession(
         updateState(touchTimestamp = false) { it.copy(agentSnapshot = snapshot) }
     }
 
-    /** The final bubble, model history and idle marker must agree even across process death. */
-    internal fun commitConversation(
+    /** The final bubble, full turn history (including tool calls/results), and snapshot must agree across restarts. */
+    internal fun commitTurn(
         userMessage: String,
         userAttachments: List<Attachment>,
-        assistant: ChatItem.AssistantMessage,
+        exchanges: List<ToolExchange>,
+        assistant: ChatItem.AssistantMessage?,
+        snapshot: AgentSessionSnapshot?,
     ) {
+        val appendedHistory = buildTurnHistoryMessages(
+            userMessage = userMessage,
+            userAttachments = userAttachments,
+            exchanges = exchanges,
+            assistantReply = assistant?.markdown.orEmpty(),
+        )
         updateState(touchTimestamp = true) { current ->
-            val saved = checkNotNull(current.agentSnapshot)
-            check(saved.status == SnapshotRunStatus.RUNNING)
             current.copy(
-                items = current.items + assistant,
-                history = current.history + listOf(
-                    Message.User(userMessage, RequestMetaInfo.Empty, userAttachments),
-                    Message.Assistant(assistant.markdown, ResponseMetaInfo.Empty),
+                items = if (assistant != null) current.items + assistant else current.items,
+                history = current.history + appendedHistory,
+                agentSnapshot = snapshot ?: current.agentSnapshot?.copy(
+                    status = SnapshotRunStatus.IDLE,
+                    resumePending = false,
+                    canRetry = false,
                 ),
-                agentSnapshot = saved.copy(status = SnapshotRunStatus.IDLE),
             )
         }
+    }
+
+    internal fun recordTurnHistory(
+        userMessage: String,
+        userAttachments: List<Attachment>,
+        exchanges: List<ToolExchange>,
+        assistantReply: String,
+        touchTimestamp: Boolean = true,
+    ) {
+        val appendedHistory = buildTurnHistoryMessages(
+            userMessage = userMessage,
+            userAttachments = userAttachments,
+            exchanges = exchanges,
+            assistantReply = assistantReply,
+        )
+        updateState(touchTimestamp = touchTimestamp) { current ->
+            current.copy(history = current.history + appendedHistory)
+        }
+    }
+
+    internal fun clearResumePending() {
+        updateState(touchTimestamp = false) { current ->
+            val snap = current.agentSnapshot ?: return@updateState current
+            current.copy(
+                agentSnapshot = snap.copy(
+                    status = SnapshotRunStatus.IDLE,
+                    resumePending = false,
+                    canRetry = false,
+                    readyTasks = taskStore.exportReadyTasks(),
+                ),
+            )
+        }
+        loopStatus.value = AgentLoopUiSnapshot(
+            sessionId = id,
+            phase = AgentLoopUiPhase.Idle,
+            activeAsyncTasks = taskStore.activeCount,
+            readyAsyncTasks = taskStore.readyCount,
+        )
+    }
+
+    private fun buildTurnHistoryMessages(
+        userMessage: String,
+        userAttachments: List<Attachment>,
+        exchanges: List<ToolExchange>,
+        assistantReply: String,
+    ): List<Message> = buildList {
+        add(Message.User(userMessage, RequestMetaInfo.Empty, userAttachments))
+        for (exchange in exchanges) {
+            if (exchange.output.text.isNotEmpty()) {
+                add(Message.Assistant(exchange.output.text, ResponseMetaInfo.Empty))
+            }
+            for (call in exchange.output.toolCalls) {
+                add(Message.Tool.Call(call.callId, call.name, call.argumentsJson, ResponseMetaInfo.Empty))
+            }
+            val resultsById = exchange.results.associateBy { it.callId }
+            val pendingImages = mutableListOf<Attachment.Image>()
+            var customCaption: String? = null
+            for (call in exchange.output.toolCalls) {
+                val res = resultsById[call.callId] ?: continue
+                add(Message.Tool.Result(call.callId, call.name, res.text, RequestMetaInfo.Empty))
+                if (res.attachments.isNotEmpty()) {
+                    pendingImages.addAll(res.attachments)
+                    if (customCaption == null && !res.imageCaption.isNullOrBlank()) {
+                        customCaption = res.imageCaption
+                    }
+                }
+            }
+            if (pendingImages.isNotEmpty()) {
+                add(
+                    Message.User(
+                        content = customCaption ?: "[tool_image_feedback]",
+                        metaInfo = RequestMetaInfo.Empty,
+                        attachments = pendingImages,
+                    ),
+                )
+            }
+            exchange.wakeInput?.let { wake ->
+                add(Message.User(wake.text, RequestMetaInfo.Empty, wake.attachments))
+            }
+        }
+        add(Message.Assistant(assistantReply, ResponseMetaInfo.Empty))
     }
 
     fun recordExchange(
@@ -1728,7 +1735,6 @@ class ChatSession(
                 current.imageUriPool.isEmpty() &&
                 current.attachments.isEmpty() &&
                 current.pendingQuestions.isEmpty() &&
-                current.pendingPlannerInputs.isEmpty() &&
                 pendingPermissionRequests.isEmpty() &&
                 current.agentSnapshot == null
             ) {
@@ -1746,7 +1752,6 @@ class ChatSession(
                 attachments = emptyList(),
                 agentSnapshot = null,
                 pendingQuestions = emptyList(),
-                pendingPlannerInputs = emptyList(),
                 activeToolCalls = emptyList(),
             )
             val updated = cleared.copy(
@@ -1827,22 +1832,6 @@ class ChatSession(
                 )
             }
 
-            val planning = activePlanningState
-            if (planning != null) {
-                val updatedQueue = current.pendingPlannerInputs + normalizedInput
-                val updated = current.copy(
-                    updatedAtMillis = System.currentTimeMillis(),
-                    pendingPlannerInputs = updatedQueue,
-                )
-                _state.value = updated.copy(
-                    sessionState = computeSessionStateLocked(updated),
-                )
-                return InputDispatchDecision.QueueForPlanner(
-                    checkpointIndex = planning.checkpointIndex,
-                    queuedCount = updatedQueue.size,
-                )
-            }
-
             return InputDispatchDecision.ForwardToChatAgent
         }
     }
@@ -1858,13 +1847,10 @@ class ChatSession(
     }
 
     private fun computeSessionStateLocked(snapshot: Snapshot): ChatSessionState {
-        val planning = activePlanningState
-        val baseState = when {
-            planning != null -> planning.copy(
-                queuedExternalInputCount = snapshot.pendingPlannerInputs.size,
-            )
-            activeChatTurnDepth > 0 -> ChatSessionState.Chatting
-            else -> ChatSessionState.Idle
+        val baseState = if (activeChatTurnDepth > 0) {
+            ChatSessionState.Chatting
+        } else {
+            ChatSessionState.Idle
         }
         val headQuestion = snapshot.pendingQuestions.firstOrNull()
         return if (headQuestion != null) {

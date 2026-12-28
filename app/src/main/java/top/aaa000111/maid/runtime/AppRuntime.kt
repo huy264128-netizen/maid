@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.os.Build
 import androidx.core.content.pm.PackageInfoCompat
-import ai.koog.agents.memory.providers.AgentMemoryProvider
 import ai.koog.prompt.executor.model.PromptExecutor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,7 +19,10 @@ import kotlinx.coroutines.launch
 import top.aaa000111.maid.asr.Asr
 import top.aaa000111.maid.learning.LearningRuntime
 import top.aaa000111.maid.agent.ChatModelBinding
-import top.aaa000111.maid.memory.MaidMemoryManager
+import top.aaa000111.maid.memory.DreamOptions
+import top.aaa000111.maid.memory.DreamSchedule
+import top.aaa000111.maid.memory.KoogDreamLlmDriver
+import top.aaa000111.maid.memory.LyraMemoryRuntime
 import top.aaa000111.maid.security.SecureKeyStorage
 import top.aaa000111.maid.provider.ChatGptAuthRepository
 import top.aaa000111.maid.provider.CustomProviderProfile
@@ -47,7 +49,6 @@ import top.aaa000111.maid.chat.ChatSession
 import top.aaa000111.maid.chat.ChatSessionRepository
 import top.aaa000111.maid.proot.ProotVtfxTerminalManager
 import top.aaa000111.maid.proot.TermuxProotRuntime
-import top.aaa000111.maid.rag.ChatRagManager
 import top.aaa000111.maid.search.KtorSearchHttpClient
 import top.aaa000111.maid.search.ProotSearXngManager
 import top.aaa000111.maid.search.SearchConfigRepository
@@ -130,7 +131,6 @@ data class AppBuildInfo(
  */
 object AppRuntime {
     val chatAgentManager get() = top.aaa000111.maid.agent.ChatAgentManager.default
-    val plannerAgentManager get() = top.aaa000111.maid.agent.PlannerAgentManager.default
     val deviceActionAgentManager get() = top.aaa000111.maid.agent.DeviceActionAgentManager.default
     val researchAgentManager get() = top.aaa000111.maid.agent.ResearchAgentManager.default
     val prootLinuxAgentManager get() = top.aaa000111.maid.agent.ProotLinuxAgentManager.default
@@ -169,8 +169,19 @@ object AppRuntime {
     private val _preferredProvider = MutableStateFlow(LlmProvider.OPENAI)
     val preferredProvider: StateFlow<LlmProvider> = _preferredProvider.asStateFlow()
 
-    val memoryProvider: AgentMemoryProvider?
-        get() = MaidMemoryManager.memoryProviderOrNull
+    @Volatile
+    private var activeMemoryRuntime: LyraMemoryRuntime? = null
+
+    val memoryRuntime: LyraMemoryRuntime?
+        get() = activeMemoryRuntime
+
+    fun syncMemoryPolicy(enabled: Boolean) {
+        activeMemoryRuntime?.setPolicy(
+            recording = enabled,
+            useMemory = enabled,
+            dreaming = enabled,
+        )
+    }
 
     private val runtimeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -501,11 +512,23 @@ object AppRuntime {
             PersonaRepository.init(appCtx)
             ShizukuManager.init(appCtx)
             PrivilegeManager.init(appCtx)
-            MaidMemoryManager.init(appCtx)
+            activeMemoryRuntime?.close()
+            val memory = LyraMemoryRuntime.create(
+                rootDir = File(appCtx.filesDir, LyraMemoryRuntime.DEFAULT_DIRECTORY_NAME),
+                scope = runtimeScope,
+            )
+            memory.setDriver(KoogDreamLlmDriver())
+            memory.configureDreaming(DreamOptions(schedule = DreamSchedule.IDLE))
+            memory.setPolicy(recording = true, useMemory = true, dreaming = true)
+            activeMemoryRuntime = memory
+            runtimeScope.launch {
+                val enabled = runCatching { AgentStepConfigRepository.isCrossChatMemoryEnabled() }
+                    .getOrDefault(true)
+                syncMemoryPolicy(enabled)
+            }
             VisionToolSet.init(appCtx)
             DeviceActionAgent.init(appCtx)
             ChatSessionRepository.init(appCtx)
-            ChatRagManager.init(appCtx)
             LearningRuntime.init(appCtx)
             MaidLangNativeRegistry.init(appCtx)
             ChatBackgroundRuntime.init(appCtx)
@@ -589,16 +612,21 @@ object AppRuntime {
             clearAllCachedExecutors()
             this.tinyModel?.close()
             this.tinyModel = tinyModel
-            if (memoryRootPath != null) {
-                MaidMemoryManager.init(rootPath = memoryRootPath)
+            activeMemoryRuntime?.close()
+            activeMemoryRuntime = if (memoryRootPath != null) {
+                LyraMemoryRuntime.create(
+                    rootDir = memoryRootPath.toFile(),
+                    scope = runtimeScope,
+                ).apply {
+                    setPolicy(recording = true, useMemory = true, dreaming = false)
+                }
             } else {
-                MaidMemoryManager.resetForTest()
+                null
             }
             VisionToolSet.resetForTest()
             DeviceActionAgent.resetForTest()
             ProotLinuxAgentLifecycleManager.resetForTest()
             ChatSessionRepository.resetForTest()
-            ChatRagManager.resetForTest()
             ChatBackgroundRuntime.resetForTest()
             LearningRuntime.resetForTest()
             sharedMaidLangTaskStore = null
@@ -633,12 +661,12 @@ object AppRuntime {
             _preferredProvider.value = LlmProvider.OPENAI
             customShizukuStatus = null
             customStoredKeysFlow = null
-            MaidMemoryManager.resetForTest()
+            activeMemoryRuntime?.close()
+            activeMemoryRuntime = null
             VisionToolSet.resetForTest()
             DeviceActionAgent.resetForTest()
             ProotLinuxAgentLifecycleManager.resetForTest()
             ChatSessionRepository.resetForTest()
-            ChatRagManager.resetForTest()
             ChatBackgroundRuntime.resetForTest()
             LearningRuntime.resetForTest()
             ChatGptAuthRepository.resetForTest()
@@ -878,7 +906,8 @@ object AppRuntime {
         ProotLinuxAgentLifecycleManager.default.disconnectDedicatedTerminal()
         ProotVtfxTerminalManager.release()
         TermuxProotRuntime.disconnectPersistentConnection()
-        ChatRagManager.close()
+        activeMemoryRuntime?.close()
+        activeMemoryRuntime = null
         ShizukuManager.release()
     }
 }

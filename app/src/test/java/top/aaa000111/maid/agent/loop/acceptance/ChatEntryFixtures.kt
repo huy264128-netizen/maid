@@ -129,7 +129,6 @@ internal suspend fun withChat(
         model = fixtureModel,
         provider = provider,
         toolRegistry = if (fixture == null) ToolRegistry.EMPTY else ToolRegistry { tools(fixture) },
-        plannerLifecycleManager = null,
         researchAgent = null,
         visionToolSet = null,
         directImageInputProvider = { false },

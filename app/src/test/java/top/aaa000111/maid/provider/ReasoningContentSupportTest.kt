@@ -29,7 +29,6 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import top.aaa000111.maid.agent.ChatAgent
-import top.aaa000111.maid.memory.MaidMemoryManager
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
@@ -135,13 +134,11 @@ class ReasoningContentSupportTest {
     @Before
     fun setUp() {
         ReasoningContentSupport.sharedCache.clear()
-        MaidMemoryManager.init(rootPath = tempFolder.root.toPath())
     }
 
     @After
     fun tearDown() {
         ReasoningContentSupport.sharedCache.clear()
-        MaidMemoryManager.resetForTest()
     }
 
     @Test
@@ -233,7 +230,7 @@ class ReasoningContentSupportTest {
     }
 
     @Test
-    fun openAiAndDeepSeekClients_passReasoningContentBackAcrossToolCallsAndMemoryExtraction() = runBlocking {
+    fun openAiAndDeepSeekClients_passReasoningContentBackAcrossToolCalls() = runBlocking {
         val capturedRequests = CopyOnWriteArrayList<JsonObject>()
         val requestCounter = AtomicInteger(0)
 
@@ -346,13 +343,13 @@ class ReasoningContentSupportTest {
                 promptExecutor = SingleLLMPromptExecutor(openAiClient),
                 model = openAiModel,
                 toolRegistry = ToolRegistry { tools(SampleToolSet()) },
-                plannerLifecycleManager = null,
-                enableMemory = true,
-                autoSaveMemory = true,
+                enableMemory = false,
+                enableSubagents = false,
+                streaming = false,
             )
             val reply1 = agent1.chat("帮我检查下设备状态")
             assertEquals("设备状态一切正常。", reply1)
-            assertEquals(3, capturedRequests.size)
+            assertEquals(2, capturedRequests.size)
 
             // 验证第 2 次（工具结果）请求已回传 reasoning_content
             val toolTurnMsgs = capturedRequests[1]["messages"] as JsonArray
@@ -365,16 +362,6 @@ class ReasoningContentSupportTest {
             assertEquals(
                 "需要先调用 getDeviceStatus 检查状态",
                 (assistantWithToolCall["reasoning_content"] as JsonPrimitive).content,
-            )
-
-            // 验证第 3 次（记忆抽取）若携带 tool_calls 也必须带 reasoning_content（且服务端未返回 400）
-            val memoryTurnMsgs = capturedRequests[2]["messages"] as JsonArray
-            assertTrue(
-                memoryTurnMsgs.filterIsInstance<JsonObject>().none { obj ->
-                    (obj["role"] as? JsonPrimitive)?.contentOrNull == "assistant" &&
-                        (obj["tool_calls"] as? JsonArray)?.isNotEmpty() == true &&
-                        "reasoning_content" !in obj
-                },
             )
 
             // 2. 验证 DeepSeekLLMClient 同样通过 ReasoningContentPlugin 正常回传
@@ -398,9 +385,9 @@ class ReasoningContentSupportTest {
                 promptExecutor = SingleLLMPromptExecutor(deepSeekClient),
                 model = deepSeekModel,
                 toolRegistry = ToolRegistry { tools(SampleToolSet()) },
-                plannerLifecycleManager = null,
                 enableMemory = false,
-                autoSaveMemory = false,
+                enableSubagents = false,
+                streaming = false,
             )
             val reply2 = agent2.chat("再次检查")
             assertEquals("设备状态一切正常。", reply2)

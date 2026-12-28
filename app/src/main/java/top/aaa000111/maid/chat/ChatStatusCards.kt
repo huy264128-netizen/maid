@@ -28,8 +28,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import top.aaa000111.maid.R
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiPhase
 import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiSnapshot
+import top.aaa000111.maid.agent.loop.subagent.SubagentStatus
+import top.aaa000111.maid.agent.loop.subagent.SubagentUiState
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.androidtool.ToolsetPermissionCatalog
 import top.aaa000111.maid.ui.theme.MaidTheme
@@ -288,14 +299,16 @@ internal fun AgentLoopStatus(
     sessionState: ChatSessionState = ChatSessionState.Idle,
     activeToolName: String? = null,
     waitingForApproval: Boolean = false,
+    onRetry: (() -> Unit)? = null,
+    onResume: (() -> Unit)? = null,
+    onDismissResume: (() -> Unit)? = null,
 ) {
-    if (status.phase == AgentLoopUiPhase.Idle) return
+    if (status.phase == AgentLoopUiPhase.Idle && !status.canRetry && !status.resumePending) return
     val interactive = status.canStop && (waitingForApproval || sessionState is ChatSessionState.WaitingAnswer)
     val message = when {
         status.canStop && sessionState is ChatSessionState.WaitingAnswer ->
             stringResource(R.string.chat_waiting_answer_status)
         status.canStop && waitingForApproval -> stringResource(R.string.chat_loop_waiting_approval)
-        status.canStop && sessionState is ChatSessionState.Planning -> planningStatus(sessionState, activeToolName)
         else -> loopStatusText(status, activeToolName)
     }
     val tint = when {
@@ -303,54 +316,246 @@ internal fun AgentLoopStatus(
         status.isRunning -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
             .padding(horizontal = 4.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (status.isRunning && !interactive) {
-            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-        } else {
-            Icon(
-                painter = painterResource(
-                    when {
-                        interactive -> R.drawable.ic_chat_session
-                        status.phase == AgentLoopUiPhase.Completed -> R.drawable.ic_check
-                        status.phase == AgentLoopUiPhase.Failed -> R.drawable.ic_close
-                        else -> R.drawable.ic_stop
-                    },
-                ),
-                contentDescription = null,
-                tint = tint,
-                modifier = Modifier.size(16.dp),
-            )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            if (status.isRunning && !interactive) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            } else {
+                Icon(
+                    painter = painterResource(
+                        when {
+                            interactive -> R.drawable.ic_chat_session
+                            status.phase == AgentLoopUiPhase.Completed -> R.drawable.ic_check
+                            status.phase == AgentLoopUiPhase.Failed -> R.drawable.ic_close
+                            else -> R.drawable.ic_stop
+                        },
+                    ),
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                if (message.isNotBlank()) {
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tint,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (status.phase == AgentLoopUiPhase.WaitingModel && status.summary.isNotBlank()) {
+                    Text(
+                        text = stringResource(R.string.chat_loop_summary, status.summary),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (status.phase == AgentLoopUiPhase.Interrupted) {
+                    Text(
+                        text = stringResource(R.string.chat_loop_interrupted_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
         }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodySmall,
-                color = tint,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (status.phase == AgentLoopUiPhase.WaitingModel && status.summary.isNotBlank()) {
+        if (!status.isRunning && (status.canRetry || status.resumePending)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (status.canRetry && onRetry != null) {
+                    OutlinedButton(onClick = onRetry) {
+                        Text(stringResource(R.string.chat_loop_retry))
+                    }
+                }
+                if (status.resumePending && onResume != null) {
+                    OutlinedButton(onClick = onResume) {
+                        Text(stringResource(R.string.chat_loop_resume))
+                    }
+                }
+                if (status.resumePending && onDismissResume != null) {
+                    TextButton(onClick = onDismissResume) {
+                        Text(stringResource(R.string.chat_loop_dismiss_resume))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SubagentPanel(
+    subagents: List<SubagentUiState>,
+    onCancelSubagent: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (subagents.isEmpty()) return
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val activeCount = subagents.count { it.isActive }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 1.dp,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (activeCount > 0) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_build),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.chat_subagents_header, activeCount, subagents.size),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                Icon(
+                    painter = painterResource(R.drawable.ic_expand_more),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    subagents.forEach { sub ->
+                        SubagentRow(subagent = sub, onCancel = { onCancelSubagent(sub.taskId) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubagentRow(
+    subagent: SubagentUiState,
+    onCancel: () -> Unit,
+) {
+    var showDetail by rememberSaveable(subagent.taskId) { mutableStateOf(false) }
+    val statusText = when (subagent.status) {
+        SubagentStatus.QUEUED -> stringResource(R.string.chat_subagent_status_queued)
+        SubagentStatus.RUNNING -> stringResource(R.string.chat_subagent_status_running, subagent.currentRound.coerceAtLeast(1))
+        SubagentStatus.COMPLETED -> stringResource(R.string.chat_subagent_status_completed)
+        SubagentStatus.PARTIAL -> stringResource(R.string.chat_subagent_status_partial)
+        SubagentStatus.FAILED -> stringResource(R.string.chat_subagent_status_failed)
+        SubagentStatus.CANCELLED -> stringResource(R.string.chat_subagent_status_cancelled)
+        SubagentStatus.TIMEOUT -> stringResource(R.string.chat_subagent_status_timeout)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { showDetail = !showDetail },
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = subagent.title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (subagent.status == SubagentStatus.FAILED || subagent.status == SubagentStatus.TIMEOUT) {
+                            MaterialTheme.colorScheme.error
+                        } else if (subagent.isActive) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+                if (subagent.isStoppable) {
+                    TextButton(onClick = onCancel) {
+                        Text(
+                            text = stringResource(R.string.chat_subagent_stop),
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+            if (subagent.isActive && subagent.outputPreview.isNotBlank()) {
                 Text(
-                    text = stringResource(R.string.chat_loop_summary, status.summary),
+                    text = subagent.outputPreview,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 3,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (status.phase == AgentLoopUiPhase.Interrupted) {
-                Text(
-                    text = stringResource(R.string.chat_loop_interrupted_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            AnimatedVisibility(visible = showDetail) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = subagent.task,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    val body = subagent.resultText ?: subagent.errorMessage
+                    if (!body.isNullOrBlank()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                        Text(
+                            text = body.take(1_000),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
             }
         }
     }
@@ -395,25 +600,5 @@ private fun AgentLoopStatusPreview() {
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun planningStatus(state: ChatSessionState.Planning, activeToolName: String?): String {
-    val title = state.currentCheckpointTitle.ifBlank { stringResource(R.string.chat_generating) }
-    val base = if (state.totalCheckpoints > 0) {
-        stringResource(R.string.chat_planning_status_with_total, state.checkpointIndex, state.totalCheckpoints, title)
-    } else {
-        stringResource(R.string.chat_planning_status, state.checkpointIndex, title)
-    }
-    val withTool = if (!activeToolName.isNullOrBlank()) {
-        base + stringResource(R.string.chat_planning_calling_tool_suffix, activeToolName)
-    } else {
-        base
-    }
-    return if (state.queuedExternalInputCount > 0) {
-        withTool + stringResource(R.string.chat_planning_queued_suffix, state.queuedExternalInputCount)
-    } else {
-        withTool
     }
 }

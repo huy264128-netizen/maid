@@ -22,7 +22,7 @@ negative_triggers:
   - 开发安卓应用
   - 反编译 APK
 tags: [android, apk, download, installer]
-agents: [CHAT, PLANNER, RESEARCH, BROWSER, LINUX]
+agents: [CHAT, RESEARCH, BROWSER, LINUX]
 ---
 
 # 下载 Android App

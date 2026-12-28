@@ -18,7 +18,6 @@ import top.aaa000111.maid.agent.loop.persistence.AgentSessionSnapshot
 import top.aaa000111.maid.agent.loop.persistence.AgentSnapshotCodec
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.provider.LlmProvider
-import top.aaa000111.maid.rag.ChatRagManager
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -376,12 +375,10 @@ object ChatSessionRepository : ChatSessionStore {
 
     override fun deleteSession(sessionId: String) {
         store?.deleteSession(sessionId)
-        ChatRagManager.enqueueDeleteSession(sessionId)
     }
 
     override fun clearAllSessions() {
         store?.clearAllSessions()
-        ChatRagManager.enqueueClearAll()
     }
 
     override fun getActiveSessionId(): String? = store?.getActiveSessionId()

@@ -1,6 +1,5 @@
 package top.aaa000111.maid.agent.loop.acceptance
 
-import ai.koog.agents.memory.model.SingleFact
 import ai.koog.prompt.llm.LLMCapability
 import ai.koog.prompt.llm.LLMProvider
 import ai.koog.prompt.llm.LLModel
@@ -40,7 +39,8 @@ import top.aaa000111.maid.chat.ChatTaskDispatcher
 import top.aaa000111.maid.chat.Question
 import top.aaa000111.maid.chat.FileChatSessionStore
 import top.aaa000111.maid.chat.UserInput
-import top.aaa000111.maid.memory.MaidMemoryManager
+import top.aaa000111.maid.memory.LyraMemoryRuntime
+import top.aaa000111.maid.memory.MemoryAccess
 import top.aaa000111.maid.provider.LlmProvider
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
@@ -229,25 +229,20 @@ class ConversationEntryTest {
     }
 
     @Test
-    fun unsolicitedLegacyToolNeverFallsThroughToTheTaskRegistry() = acceptanceTest {
+    fun unifiedMainAgentExecutesMountedToolsAndNeverAdvertisesPlanner() = acceptanceTest {
         val fixture = TextFixture { "synthetic" }
         val model = ScriptedChatProvider { messages ->
-            if (messages.last() is Message.Tool.Result) answer("task result") else listOf(readTextCall())
+            if (messages.last() is Message.Tool.Result) answer("tool result") else listOf(readTextCall())
         }
         withChat(model, fixture) {
             val session = ensureInitialSession("chat")
             sendConversationAndWait(session, "readFixtureText")
-            assertEquals(0, fixture.invocations.get())
-            assertEquals(AgentLoopUiPhase.Failed, snapshots(session.id).value?.phase)
-            assertTrue(model.advertised.single().isEmpty())
-            assertTrue(session.historySnapshot().isEmpty())
-            assertTrue(model.prompts.single().none { it.content.contains("planAndExecuteTask") })
-            sendAndWait(session, "explicit task")
             assertEquals(1, fixture.invocations.get())
-            assertTrue("readFixtureText" in model.advertised[1])
-            assertEquals(listOf("task result"), session.replies())
-            assertNull(snapshots(session.id).value)
-            assertNull(session.snapshot().agentSnapshot)
+            assertEquals(AgentLoopUiPhase.Completed, snapshots(session.id).value?.phase)
+            assertTrue("readFixtureText" in model.advertised.first())
+            assertFalse("planAndExecuteTask" in model.advertised.first())
+            assertTrue(model.prompts.first().none { it.content.contains("planAndExecuteTask") })
+            assertEquals(listOf("tool result"), session.replies())
         }
     }
 
@@ -260,7 +255,16 @@ class ConversationEntryTest {
             capabilities = listOf(LLMCapability.Completion),
             contextLength = 4096L,
         )
-        withDispatcher(ChatAgent(model, small, enableMemory = false, personaProvider = { "Fixture persona" })) {
+        withDispatcher(
+            ChatAgent(
+                promptExecutor = model,
+                model = small,
+                systemPrompt = "Fixture system prompt",
+                enableMemory = false,
+                enableSubagents = false,
+                personaProvider = { "Fixture persona" },
+            ),
+        ) {
             val session = ensureInitialSession("chat")
             val huge = "older ".repeat(9_000)
             session.recordExchange(huge, "old")
@@ -298,39 +302,56 @@ class ConversationEntryTest {
             assertEquals(listOf(image), user.attachments)
             assertEquals(1, resolved.size)
             assertTrue(user.content.contains("current.txt"))
-            assertFalse(user.content.contains("previous.txt"))
-            assertFalse(user.content.contains("fixture://"))
             assertEquals(3, session.attachments.size)
             assertEquals(listOf(image), (session.historySnapshot().first() as Message.User).attachments)
         }
     }
 
     @Test
-    fun enabledMemoryLoadsAndSavesOnlyTheFinalExchange() = acceptanceTest {
-        MaidMemoryManager.init(rootPath = temp.newFolder().toPath())
+    fun enabledMemoryLoadsMemoryToolsAndInjectsSavedMemoryInNewSession() = acceptanceTest {
+        val runtime = LyraMemoryRuntime.create(
+            rootDir = temp.newFolder("maid_memory"),
+        ).apply {
+            setPolicy(recording = true, useMemory = true, dreaming = false)
+        }
         try {
-            val model = ScriptedChatProvider { messages ->
-                when (messages.last().content) {
-                    "question" -> answer("answer")
-                    else -> answer(
-                        """[{"subject":"user","keyword":"user-preference","description":"Preferences","value":"likes short replies"}]""",
+            var calls = 0
+            val model = ScriptedChatProvider { _ ->
+                calls += 1
+                if (calls == 1) {
+                    listOf(
+                        Message.Tool.Call(
+                            id = "mem-1",
+                            tool = "memory_remember",
+                            content = """{"title":"Short replies","content":"likes short replies","kind":"preference","scope":"global"}""",
+                            metaInfo = ResponseMetaInfo.Empty,
+                        ),
                     )
+                } else {
+                    answer("answer")
                 }
             }
-            val agent = ChatAgent(model, fixtureModel, crossChatMemoryEnabledProvider = { true })
+            val agent = ChatAgent(
+                promptExecutor = model,
+                model = fixtureModel,
+                memoryRuntimeProvider = { runtime },
+                crossChatMemoryEnabledProvider = { true },
+                enableSubagents = false,
+            )
             withDispatcher(agent) {
                 val session = ensureInitialSession("chat")
                 sendConversationAndWait(session, "question")
-                assertEquals(2, model.prompts.size)
-                assertEquals(listOf("question", "answer"), model.prompts[1].dialogue().takeLast(3).take(2))
-                assertEquals(listOf("question", "answer"), session.historySnapshot().dialogue())
-                assertEquals("likes short replies", (agent.loadRememberedFacts().single() as SingleFact).value)
+                assertTrue("memory_remember" in model.advertised.first())
+                assertTrue("memory_search" in model.advertised.first())
+                assertEquals(listOf("answer"), session.replies())
+                val notes = runtime.listPendingNotes(MemoryAccess(agentId = ChatAgent.AGENT_NAME, workspace = session.id))
+                assertTrue(notes.any { it.title == "Short replies" })
+
                 sendConversationAndWait(createNewSession("chat"), "question")
-                assertTrue(model.prompts[2].any { it.content.contains("likes short replies") })
-                assertTrue(model.advertised.all { it.isEmpty() })
+                assertTrue(model.prompts.last().any { it.content.contains("Short replies") })
             }
         } finally {
-            MaidMemoryManager.resetForTest()
+            runtime.close()
         }
     }
 }

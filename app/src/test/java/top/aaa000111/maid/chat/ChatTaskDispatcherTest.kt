@@ -17,8 +17,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -36,7 +36,6 @@ import top.aaa000111.maid.learning.TaskRecorder
 import top.aaa000111.maid.learning.VerificationStatus
 import top.aaa000111.maid.skill.SkillRepository
 import top.aaa000111.maid.agent.ChatAgent
-import top.aaa000111.maid.memory.MaidMemoryManager
 import top.aaa000111.maid.provider.LlmProvider
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -71,7 +70,20 @@ class ChatTaskDispatcherTest {
             prompt: Prompt,
             model: LLModel,
             tools: List<ToolDescriptor>,
-        ): Flow<StreamFrame> = emptyFlow()
+        ): Flow<StreamFrame> = flow {
+            val responses = onExecute(prompt, tools)
+            var finishReason = "stop"
+            for (resp in responses) {
+                when (resp) {
+                    is Message.Assistant -> if (resp.content.isNotEmpty()) emit(StreamFrame.Append(resp.content))
+                    is Message.Tool.Call -> {
+                        finishReason = "tool_calls"
+                        emit(StreamFrame.ToolCall(resp.id, resp.tool, resp.content))
+                    }
+                }
+            }
+            emit(StreamFrame.End(finishReason, ResponseMetaInfo.Empty))
+        }
 
         override suspend fun moderate(
             prompt: Prompt,
@@ -81,14 +93,12 @@ class ChatTaskDispatcherTest {
 
     @Before
     fun setUp() {
-        MaidMemoryManager.init(rootPath = tempFolder.root.toPath())
         evidence = TaskEvidenceRepository(tempFolder.root.toPath().resolve("evidence"))
         recorder = TaskRecorder(evidence, SkillRepository(tempFolder.root.toPath().resolve("skills")))
     }
 
     @After
     fun tearDown() {
-        MaidMemoryManager.resetForTest()
     }
 
     @Test

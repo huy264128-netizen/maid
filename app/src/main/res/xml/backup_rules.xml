@@ -7,5 +7,6 @@
     <exclude domain="file" path="maid_sessions" />
     <exclude domain="file" path="session_attachments" />
     <exclude domain="file" path="koog_memory" />
+    <exclude domain="file" path="maid_memory" />
     <exclude domain="file" path="maidlang_tasks" />
 </full-backup-content>

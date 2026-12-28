@@ -56,9 +56,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.MutableStateFlow
 import top.aaa000111.maid.R
 import top.aaa000111.maid.agent.loop.core.AgentRound
+import top.aaa000111.maid.agent.loop.guard.ApprovalRequest
 import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiPhase
 import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiSnapshot
 import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiSource
+import top.aaa000111.maid.agent.loop.subagent.SubagentUiState
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.provider.LlmProvider
 import top.aaa000111.maid.settings.ModelOutputDisplayMode
@@ -84,8 +86,11 @@ fun ChatScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val status = uiState.collectLoopStatus(agentLoopSource)
-    val request = key(viewModel, uiState.currentSessionId) {
-        remember { viewModel.historyRequest(uiState.currentSessionId) }?.collectAsStateWithLifecycle()?.value
+    val approval = key(viewModel, uiState.currentSessionId) {
+        remember { viewModel.pendingApproval(uiState.currentSessionId) }.collectAsStateWithLifecycle().value
+    }
+    val subagents by key(viewModel, uiState.currentSessionId) {
+        remember { viewModel.subagents(uiState.currentSessionId) }.collectAsStateWithLifecycle()
     }
     val persona by viewModel.personaConfig.collectAsStateWithLifecycle(initialValue = PersonaConfig())
     val presets by viewModel.personaPresets.collectAsStateWithLifecycle()
@@ -95,6 +100,11 @@ fun ChatScreen(
     ChatScreenContent(
         uiState = uiState,
         loopStatus = status,
+        subagents = subagents,
+        onCancelSubagent = viewModel::cancelSubagent,
+        onRetryGenerating = viewModel::retryGenerating,
+        onResumeGenerating = viewModel::resumeGenerating,
+        onDismissResume = viewModel::dismissResume,
         onVoiceText = viewModel::appendVoiceText,
         onOpenSettings = onOpenSettings,
         onOpenTerminal = onOpenTerminal,
@@ -107,13 +117,12 @@ fun ChatScreen(
         onAddImageUris = viewModel::addImageUris,
         onRemoveImageUri = viewModel::removeImageUri,
         onSendMessage = viewModel::sendMessage,
-        onSendTask = viewModel::sendTaskMessage,
-        historyConfirmation = { stop ->
-            if (request != null && request.id.sessionId == status.sessionId && request.id.round == status.round) {
-                key(request.id) {
-                    HistoryConfirmationDialog(
-                        query = request.query,
-                        onDecision = { viewModel.decideHistoryRequest(request, it) },
+        approvalConfirmation = { stop ->
+            if (approval != null && approval.sessionId == status.sessionId) {
+                key(approval.id) {
+                    ApprovalConfirmationDialog(
+                        request = approval,
+                        onDecision = { viewModel.respondApproval(approval, it) },
                         onStop = stop,
                     )
                 }
@@ -140,19 +149,34 @@ fun ChatScreen(
 }
 
 @Composable
-private fun HistoryConfirmationDialog(query: String, onDecision: (Boolean) -> Unit, onStop: () -> Unit) {
+private fun ApprovalConfirmationDialog(
+    request: ApprovalRequest,
+    onDecision: (Boolean) -> Unit,
+    onStop: () -> Unit,
+) {
     AlertDialog(
         onDismissRequest = { onDecision(false) },
-        title = { Text(stringResource(R.string.chat_loop_history_title)) },
+        title = { Text(stringResource(R.string.chat_approval_title, request.title.ifBlank { request.toolName })) },
         text = {
-            Text(
-                text = stringResource(R.string.chat_loop_history_detail, query),
+            Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-            )
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (request.details.isNotBlank()) {
+                    Text(text = request.details)
+                }
+                if (request.hint.isNotBlank()) {
+                    Text(
+                        text = request.hint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
         },
         confirmButton = {
             TextButton(onClick = { onDecision(true) }) {
-                Text(stringResource(R.string.chat_loop_history_allow))
+                Text(stringResource(R.string.chat_approval_allow))
             }
         },
         dismissButton = {
@@ -161,7 +185,7 @@ private fun HistoryConfirmationDialog(query: String, onDecision: (Boolean) -> Un
                     Text(stringResource(R.string.chat_loop_stop), color = MaterialTheme.colorScheme.error)
                 }
                 TextButton(onClick = { onDecision(false) }) {
-                    Text(stringResource(R.string.chat_loop_history_deny))
+                    Text(stringResource(R.string.chat_approval_deny))
                 }
             }
         },
@@ -196,13 +220,15 @@ fun ChatScreenContent(
     personaControl: @Composable () -> Unit = {},
     onVoiceText: ((String, String) -> Unit)? = null,
     loopStatus: AgentLoopUiSnapshot? = null,
-    onSendTask: ((String) -> Unit)? = null,
-    historyConfirmation: @Composable (stop: () -> Unit) -> Unit = {},
+    subagents: List<SubagentUiState> = emptyList(),
+    onCancelSubagent: (String) -> Unit = {},
+    onRetryGenerating: (() -> Unit)? = null,
+    onResumeGenerating: (() -> Unit)? = null,
+    onDismissResume: (() -> Unit)? = null,
+    approvalConfirmation: @Composable (stop: () -> Unit) -> Unit = {},
     onOpenFile: (attachmentId: String?, fileName: String, uri: String, fallbackUri: String) -> Unit = { _, _, _, _ -> },
 ) {
     val status = uiState.agentLoopStatus(loopStatus)
-    val canSelectTask = onSendTask != null && !status.isRunning && !uiState.isPlanning && uiState.pendingQuestion == null
-    var taskSelected by remember(uiState.currentSessionId, canSelectTask) { mutableStateOf(false) }
     val hideTools = uiState.modelOutputDisplayMode == ModelOutputDisplayMode.HIDE
     val visibleMessages = remember(uiState.currentMessages, uiState.modelOutputDisplayMode) { uiState.visibleMessages }
     var confirmingStop by remember(status.sessionId, status.round?.runId, status.legacyTurnId, status.canStop) {
@@ -283,16 +309,26 @@ fun ChatScreenContent(
                     onConfirmPermissionRequest = onConfirmPermissionRequest,
                     onRequestPrivilege = onRequestPrivilege,
                     onOpenFile = onOpenFile,
+                    onRetry = onRetryGenerating,
+                    onResume = onResumeGenerating,
+                    onDismissResume = onDismissResume,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
                 )
 
+                if (subagents.isNotEmpty()) {
+                    SubagentPanel(
+                        subagents = subagents,
+                        onCancelSubagent = onCancelSubagent,
+                    )
+                }
+
                 // 3. 底部独立拆出的用户输入组件
                 ChatInputBar(
                     inputText = uiState.inputText,
                     hasPendingQuestion = uiState.pendingQuestion != null,
-                    isPlanning = uiState.isPlanning,
+                    isYielding = status.phase == AgentLoopUiPhase.Yielding,
                     pendingFileUris = uiState.pendingFileUris,
                     pendingImageUris = uiState.pendingImageUris,
                     isGenerating = status.isRunning,
@@ -307,16 +343,7 @@ fun ChatScreenContent(
                     },
                     onRemoveFileUri = onRemoveFileUri,
                     onRemoveImageUri = onRemoveImageUri,
-                    taskSelected = taskSelected,
-                    onToggleTask = if (canSelectTask) ({ taskSelected = !taskSelected }) else null,
-                    onSendClick = {
-                        if (taskSelected && canSelectTask) {
-                            taskSelected = false
-                            onSendTask.invoke(uiState.currentSessionId)
-                        } else {
-                            onSendMessage()
-                        }
-                    },
+                    onSendClick = onSendMessage,
                     onStopClick = { confirmingStop = true },
                     isStopping = status.phase == AgentLoopUiPhase.Cancelling,
                     voiceInput = voiceInput,
@@ -346,7 +373,7 @@ fun ChatScreenContent(
             onDismiss = { confirmingStop = false },
         )
     } else if (status.canStop) {
-        historyConfirmation { confirmingStop = true }
+        approvalConfirmation { confirmingStop = true }
     }
 
     if (showSessionSheet) {

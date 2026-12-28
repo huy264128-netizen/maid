@@ -4,6 +4,7 @@ import androidx.annotation.StringRes
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.androidtool.PrivilegeOverview
 import top.aaa000111.maid.androidtool.ScreenCaptureResult
+import top.aaa000111.maid.memory.DreamStatus
 import top.aaa000111.maid.proot.RootfsArchiveStatus
 import top.aaa000111.maid.provider.ChatGptAuthState
 import top.aaa000111.maid.provider.CustomProviderProfile
@@ -72,10 +73,9 @@ data class SettingsUiState(
     val safetyConfig: ModelSafetyConfig = ModelSafetyConfig.DEFAULT,
     val savedAgentStepConfig: AgentStepConfig = AgentStepConfig.DEFAULT,
     val draftChatStepInput: String = AgentStepConfig.DEFAULT_CHAT_MAX_ITERATIONS.toString(),
-    val draftPlannerStepInput: String = AgentStepConfig.DEFAULT_PLANNER_MAX_ITERATIONS_PER_CHECKPOINT.toString(),
-    val draftPlannerCheckpointInput: String = AgentStepConfig.DEFAULT_PLANNER_MAX_CHECKPOINTS.toString(),
     val draftDeviceActionStepInput: String = AgentStepConfig.DEFAULT_DEVICE_ACTION_MAX_ITERATIONS.toString(),
     val isSavingAgentSteps: Boolean = false,
+    val dreamStatus: DreamStatus = DreamStatus(),
     val rootfsArchiveStatus: RootfsArchiveStatus = RootfsArchiveStatus(),
     val tinyModelOptions: List<TinyModelOption> = emptyList(),
     val tinyModelSelection: TinyModelSelection = TinyModelSelection(),
@@ -252,18 +252,16 @@ internal data class SecurityAndAgentStepState(
     val safetyConfig: ModelSafetyConfig,
     val savedAgentStepConfig: AgentStepConfig,
     val draftChatStepInput: String,
-    val draftPlannerStepInput: String,
-    val draftPlannerCheckpointInput: String,
     val draftDeviceActionStepInput: String,
     val isSavingAgentSteps: Boolean,
+    val dreamStatus: DreamStatus = DreamStatus(),
     val rootfsArchiveStatus: RootfsArchiveStatus = RootfsArchiveStatus(),
     val tinyModel: TinyModelSectionState = TinyModelSectionState(),
 )
 
 internal data class AgentStepDraftSnapshot(
     val chatInput: String,
-    val plannerStepInput: String,
-    val plannerCheckpointInput: String,
     val deviceInput: String,
     val isSaving: Boolean,
+    val dreamStatus: DreamStatus = DreamStatus(),
 )

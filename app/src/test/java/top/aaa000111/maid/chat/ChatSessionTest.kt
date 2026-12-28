@@ -15,7 +15,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -60,7 +60,20 @@ class ChatSessionTest {
             prompt: Prompt,
             model: LLModel,
             tools: List<ToolDescriptor>,
-        ): Flow<StreamFrame> = emptyFlow()
+        ): Flow<StreamFrame> = flow {
+            val responses = execute(prompt, model, tools)
+            var finishReason = "stop"
+            for (resp in responses) {
+                when (resp) {
+                    is Message.Assistant -> if (resp.content.isNotEmpty()) emit(StreamFrame.Append(resp.content))
+                    is Message.Tool.Call -> {
+                        finishReason = "tool_calls"
+                        emit(StreamFrame.ToolCall(resp.id, resp.tool, resp.content))
+                    }
+                }
+            }
+            emit(StreamFrame.End(finishReason, ResponseMetaInfo.Empty))
+        }
 
         override suspend fun moderate(
             prompt: Prompt,
@@ -234,7 +247,7 @@ class ChatSessionTest {
             model = testModel,
             provider = LlmProvider.OPENAI,
             enableMemory = false,
-            autoSaveMemory = false,
+            enableSubagents = false,
         )
         val session = ChatSession(chatAgent = agent)
 
@@ -326,7 +339,7 @@ class ChatSessionTest {
             model = testModel,
             provider = LlmProvider.DEEPSEEK,
             enableMemory = false,
-            autoSaveMemory = false,
+            enableSubagents = false,
         )
 
         val result = session.input("帮我分阶段处理任务", chatAgent = agent)
@@ -395,65 +408,20 @@ class ChatSessionTest {
     }
 
     @Test
-    fun stateMachine_transitionsBetweenIdleChattingPlanningWaitingAnswerAndQueuesExternalInputs() = runBlocking {
+    fun stateMachine_transitionsBetweenIdleChattingAndWaitingAnswer() = runBlocking {
         val session = ChatSession()
         assertEquals(ChatSessionState.Idle, session.sessionState)
-        assertFalse(session.isPlanning())
 
         session.withTurnLock {
             assertEquals(ChatSessionState.Chatting, session.sessionState)
 
-            session.enterPlanning(
-                checkpointIndex = 1,
-                totalCheckpoints = 3,
-                currentCheckpointTitle = "分析环境",
-            )
-            assertTrue(session.isPlanning())
-            assertEquals(
-                ChatSessionState.Planning(
-                    checkpointIndex = 1,
-                    totalCheckpoints = 3,
-                    currentCheckpointTitle = "分析环境",
-                    queuedExternalInputCount = 0,
-                ),
-                session.sessionState,
-            )
-
-            // 规划期间发送外部输入：直接进入 GUI 并暂存，不阻塞在 turnMutex 上
-            val queuedResult = session.input("补充条件：仅查看设置页")
-            assertTrue(queuedResult is ChatInputResult.QueuedForPlanner)
-            val queued = queuedResult as ChatInputResult.QueuedForPlanner
-            assertEquals(1, queued.checkpointIndex)
-            assertEquals(1, queued.queuedCount)
-            assertEquals(1, session.pendingPlannerInputs.size)
-            assertEquals(
-                1,
-                (session.sessionState as ChatSessionState.Planning).queuedExternalInputCount,
-            )
-
-            // 规划期间弹出 Question 时优先进入 WaitingAnswer，回答后恢复 Planning
+            // 执行期间弹出 Question 时优先进入 WaitingAnswer，回答后恢复 Chatting
             val deferredAnswer = async { session.askQuestionAndWait("是否继续高风险检查？") }
             delay(20)
             assertTrue(session.sessionState is ChatSessionState.WaitingAnswer)
-            assertTrue(session.isPlanning())
             val answerResult = session.input("允许")
             assertTrue(answerResult is ChatInputResult.QuestionAnswered)
             assertEquals("允许", deferredAnswer.await())
-            assertTrue(session.sessionState is ChatSessionState.Planning)
-
-            // 下个检查点排空外部输入并推进进度
-            val drained = session.drainPendingPlannerInputs()
-            assertEquals(listOf("补充条件：仅查看设置页"), drained.map { it.text })
-            assertTrue(session.pendingPlannerInputs.isEmpty())
-            session.updatePlanningCheckpoint(
-                checkpointIndex = 2,
-                totalCheckpoints = 3,
-                currentCheckpointTitle = "执行验证",
-            )
-            assertEquals(2, (session.sessionState as ChatSessionState.Planning).checkpointIndex)
-
-            session.exitPlanning()
-            assertFalse(session.isPlanning())
             assertEquals(ChatSessionState.Chatting, session.sessionState)
         }
 
@@ -461,7 +429,7 @@ class ChatSessionTest {
     }
 
     @Test
-    fun uriPool_stashesAllInputFileAndImageUrisAcrossTurnsQuestionsAndPlanning() = runBlocking {
+    fun uriPool_stashesAllInputFileAndImageUrisAcrossTurnsAndQuestions() = runBlocking {
         val session = ChatSession()
         assertTrue(session.uriPool.isEmpty())
 
@@ -477,15 +445,11 @@ class ChatSessionTest {
         assertEquals(listOf("content://docs/config.yaml"), session.fileUriPool)
         assertEquals(listOf("content://media/preview.png"), session.imageUriPool)
 
-        // 2. 规划期间中途输入的文件 URI 也自动暂存进会话公用 URI 池
-        session.enterPlanning(checkpointIndex = 1, totalCheckpoints = 2, currentCheckpointTitle = "检查")
-        session.input(
-            UserInput(
-                text = "补充日志",
-                fileUris = listOf("content://docs/trace.log"),
-            ),
+        // 2. 普通追加用户消息的文件 URI 也自动暂存进会话公用 URI 池
+        session.appendUserItem(
+            content = "补充日志",
+            fileUris = listOf("content://docs/trace.log"),
         )
-        session.exitPlanning()
         assertEquals(
             listOf("content://docs/config.yaml", "content://docs/trace.log"),
             session.fileUriPool,

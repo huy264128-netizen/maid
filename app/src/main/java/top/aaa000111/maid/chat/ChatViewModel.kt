@@ -19,8 +19,10 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.aaa000111.maid.R
-import top.aaa000111.maid.agent.loop.HistoryRequest
+import top.aaa000111.maid.agent.loop.guard.ApprovalRequest
 import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiSource
+import top.aaa000111.maid.agent.loop.subagent.SubagentUiState
+import java.util.UUID
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.androidtool.PrivilegeManager
 import top.aaa000111.maid.provider.LlmProviderRegistry
@@ -39,11 +41,31 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val dispatcher: ChatTaskDispatcher = ChatBackgroundRuntime.current
     val agentLoopSource: AgentLoopUiSource get() = dispatcher
 
-    internal fun historyRequest(sessionId: String) = dispatcher.historyRequest(sessionId)
+    fun pendingApproval(sessionId: String): StateFlow<ApprovalRequest?> =
+        dispatcher.pendingApproval(sessionId)
 
-    internal fun decideHistoryRequest(request: HistoryRequest, approved: Boolean) {
-        if (request.id.sessionId != currentSessionId.value) return
-        dispatcher.decideHistoryRequest(request.id, approved)
+    fun respondApproval(request: ApprovalRequest, approved: Boolean) {
+        if (request.sessionId != currentSessionId.value) return
+        dispatcher.respondApproval(request.sessionId, request.id, approved)
+    }
+
+    fun subagents(sessionId: String): StateFlow<List<SubagentUiState>> =
+        dispatcher.subagents(sessionId)
+
+    fun cancelSubagent(taskId: String) {
+        dispatcher.cancelSubagent(currentSessionId.value, taskId)
+    }
+
+    fun retryGenerating() {
+        dispatcher.retrySession(currentSessionId.value)
+    }
+
+    fun resumeGenerating() {
+        dispatcher.resumeSession(currentSessionId.value)
+    }
+
+    fun dismissResume() {
+        dispatcher.dismissResume(currentSessionId.value)
     }
 
     private val defaultSessionTitle: String =
@@ -257,13 +279,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         pendingImageUris.value = emptyList()
     }
 
-    fun sendMessage() = sendDraft(task = false)
-
-    fun sendTaskMessage(sessionId: String) {
-        if (currentSessionId.value == sessionId) sendDraft(task = true)
-    }
-
-    private fun sendDraft(task: Boolean) {
+    fun sendMessage() {
         if (isSwitchingModelGroup.value || _isSwitchingPersona.value) return
         val userInput = UserInput(
             text = inputText.value,
@@ -273,12 +289,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (userInput.isBlank) return
 
         val session = dispatcher.findSession(currentSessionId.value) ?: return
-        val canAcceptExternalInput = session.hasPendingQuestion() || session.isPlanning()
+        val canAcceptExternalInput = session.hasPendingQuestion() || dispatcher.isSessionYielding(session.id)
         if (dispatcher.isSessionGenerating(session.id) && !canAcceptExternalInput) {
             return
         }
 
-        val accepted = if (task) dispatcher.submitInput(session, userInput) else dispatcher.submitMessage(session, userInput)
+        val accepted = dispatcher.submitMessage(session, userInput)
         if (accepted) {
             inputText.value = ""
             clearPendingAttachments()

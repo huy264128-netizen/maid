@@ -1,17 +1,18 @@
 # LlmProvider 接入指南与架构文档
 
-`top.aaa000111.maid.provider` 负责统一管理 Maid 应用内所有大语言模型服务商（LLM Provider）的注册定义、鉴权凭据、多自定义端点档案、实时模型列表与能力元数据拉取、插件化适配器注册中心、Koog `PromptExecutor` 构建以及四角色能力分层配置。
+`top.aaa000111.maid.provider` 负责统一管理 Maid 应用内所有大语言模型服务商（LLM Provider）的注册定义、鉴权凭据、多自定义端点档案、实时模型列表与能力元数据拉取、插件化适配器注册中心、Koog `PromptExecutor` 构建以及双角色模型配置（`ModelRole.MAIN` 与 `ModelRole.VISION`）。
 
 自引入 **OpenAI「Sign in with ChatGPT」** 并完成插件化改造后，Maid 已实现：
 - **「API Key 管理」与「模型选择」解耦**：前者仅管理带 `ApiKeySpec` 的静态密钥服务商（支持多自定义 OpenAI 兼容端点档案），后者面向更广泛的模型服务商超集（同时支持 API Key、OAuth 2.0 账号登录及未来本地/托管服务商）。
 - **插件化 `LlmProviderAdapter` + `LlmProviderRegistry`**：上层运行态与 UI 不再散落 `when (provider.authType)` 分支。
+- **双角色配置与自动多模态视觉路由**：仅保留 `ModelRole.MAIN`（普通模型）与 `ModelRole.VISION`（视觉模型），并支持自动兼容迁移历史版本的多角色配置；当两者配置完全一致时自动使用普通模型原生多模态，不同时交由独立视觉模型处理。
 - **统一 Ktor + OkHttp 网络栈**：模型拉取、OAuth 令牌交换、JWKS 公钥拉取与 Responses API 推理均共享统一网络层。
 
 ---
 
 ## 图片生成
 
-聊天的任务模式和 Planner 可调用独立的 `ImageGenProvider`。生图复用 API Key 管理中的凭据和自定义端点档案，默认图片服务商、端点和模型 ID 由模型选择页单独持久化；工具参数可覆盖默认选择。当前支持 OpenAI 和自定义兼容服务的 `/images/generations`、xAI 的同名接口、OpenRouter 的 `/images` 与 Gemini 原生的 `generateContent`。结果以 PNG、JPEG 或 WebP 会话附件交付。服务商返回的图片下载链接仅在后台读取，且不会附带 API Key。生图的等待与附件 ID 见 [Agent Manager 文档](agent_managers.md)。
+主智能体（及其自相似子代理）可通过 `ImageGenAgentManager` 调用独立的 `ImageGenProvider`。生图复用 API Key 管理中的凭据和自定义端点档案，默认图片服务商、端点和模型 ID 由模型选择页单独持久化；工具参数可覆盖默认选择。当前支持 OpenAI 和自定义兼容服务的 `/images/generations`、xAI 的同名接口、OpenRouter 的 `/images` 与 Gemini 原生的 `generateContent`。结果以 PNG、JPEG 或 WebP 会话附件交付。服务商返回的图片下载链接仅在后台读取，且不会附带 API Key。生图的等待与附件 ID 见 [Agent Manager 文档](agent_managers.md)。
 
 ## 1. 架构总览
 
@@ -20,11 +21,11 @@
  ├── API Key 管理 ─────────► LlmProvider.apiKeyProviders ──► LlmKeyRepository ──► SecureKeyStorage (Tink AES-256-GCM)
  │                             └── CUSTOM 多端点档案 ────────► ModelConfigRepository (CustomProviderProfile)
  ├── Sign in with ChatGPT ──► LlmProvider.CHATGPT ──────────► ChatGptAuthRepository (Custom Tabs + OAuth 2.0 + PKCE + JWKS RS256)
- ├── 清除数据 ──────────────► 支持独立勾选/清理聊天记录、API Key、ChatGPT 登录会话、PRoot Rootfs
- └── 模型选择 (4 Role) ─────► configuredModelTargets (List<ModelProviderTarget>)
+ ├── 清除数据 ──────────────► 支持独立勾选/清理聊天记录与记忆、API Key、ChatGPT 登录会话、PRoot Rootfs
+ └── 模型选择 (2 Role: MAIN / VISION) ─► configuredModelTargets (List<ModelProviderTarget>)
                                    │
                                    ├── 实时拉取模型与元数据 ──► LlmProviderRegistry.fetchModels ──► LlmProviderModelFetcher (Ktor)
-                                   └── 持久化角色绑定与快照 ──► ModelConfigRepository (DataStore)
+                                   └── 持久化双角色绑定、历史与配置组 ──► ModelConfigRepository / ModelConfigGroup (DataStore)
                                                                        │
                                                                        ▼
 插件化适配与运行态调度 (LlmProviderRegistry / AppRuntime / ChatAgent / ChatBackgroundRuntime / ChatViewModel)
@@ -32,7 +33,7 @@
  │    ├── observeAllAvailability() ──► AppRuntime 后台订阅：服务商失效时自动淘汰对应 CachedRoleExecutor
  │    ├── checkAvailability() / fetchModels() / createExecutor() / prootEnvSpec()
  │    └── resolveKoogModel(modelId, metadata) ──► 动态应用 contextLength / Vision / Tools 能力
- └── AppRuntime.resolveModelBinding(preferredRoles)（ChatAgent 与子 Agent 统一入口：就绪校验 + 失效淘汰 + 顺延回退）
+ └── AppRuntime.resolveModelBinding(preferredRoles) + isMainModelSameAsVisionModel() / shouldUseDirectMultimodalVision()
       ├── API Key 服务商 ──► Koog OpenAI / Anthropic / Google / DeepSeek / OpenRouter Client
       │                       └── ProviderHttpClient.createReasoningAwareHttpClient() (ReasoningContentSupport)
       └── ChatGPT OAuth ───► ChatGptResponsesPromptExecutor (POST /v1/responses, store=false, stream=true, reasoning_summary)
@@ -48,11 +49,12 @@
 | [`app/src/main/java/top/aaa000111/maid/provider/LlmKeyRepository.kt`](../app/src/main/java/top/aaa000111/maid/provider/LlmKeyRepository.kt) | 管理内置与多自定义端点档案的 API Key Tink 加密读写、脱敏与精准清理（不误清 ChatGPT OAuth 存储键） |
 | [`app/src/main/java/top/aaa000111/maid/provider/ChatGptAuth.kt`](../app/src/main/java/top/aaa000111/maid/provider/ChatGptAuth.kt) | OpenAI「Sign in with ChatGPT」完整 OAuth 2.0 + OIDC + PKCE + `127.0.0.1` 回环回调 + 动态注册 + 串行刷新轮换 + `ChatGptJwksVerifier`（JDK RS256 本地验签） |
 | [`app/src/main/java/top/aaa000111/maid/provider/ChatGptResponsesPromptExecutor.kt`](../app/src/main/java/top/aaa000111/maid/provider/ChatGptResponsesPromptExecutor.kt) | 遵循 ChatGPT Plan Usage 约束的 OpenAI Responses API Koog `PromptExecutor`（SSE 流式文本、工具调用、图片多模态、401 刷新重试与 `reasoning_summary_text` 回调） |
-| [`app/src/main/java/top/aaa000111/maid/provider/ModelConfig.kt`](../app/src/main/java/top/aaa000111/maid/provider/ModelConfig.kt) | 定义 `ModelRole`、`LlmModelMetadata`、`RoleModelSelection`、`LlmModelOption` 与 `LlmModelCatalog`（支持按动态元数据构造 `LLModel`） |
-| [`app/src/main/java/top/aaa000111/maid/provider/ModelConfigRepository.kt`](../app/src/main/java/top/aaa000111/maid/provider/ModelConfigRepository.kt) | 持久化四角色模型绑定（含 `customProviderId` 与 `LlmModelMetadata` 快照）及多自定义端点档案 `CustomProviderProfile`（透明兼容旧 `custom_provider_base_url`） |
+| [`app/src/main/java/top/aaa000111/maid/provider/ModelConfig.kt`](../app/src/main/java/top/aaa000111/maid/provider/ModelConfig.kt) | 定义双角色 `ModelRole`（`MAIN` / `VISION`）、`isSameModelSelection`、`LlmModelMetadata`、`RoleModelSelection`、`LlmModelOption` 与 `LlmModelCatalog`（支持按动态元数据构造 `LLModel`） |
+| [`app/src/main/java/top/aaa000111/maid/provider/ModelConfigRepository.kt`](../app/src/main/java/top/aaa000111/maid/provider/ModelConfigRepository.kt) | 持久化双角色模型绑定（含 `customProviderId` 与 `LlmModelMetadata` 快照）、多自定义端点档案 `CustomProviderProfile` 及旧版配置向后兼容迁移 |
+| [`app/src/main/java/top/aaa000111/maid/provider/ModelConfigGroup.kt`](../app/src/main/java/top/aaa000111/maid/provider/ModelConfigGroup.kt) | 具名双角色模型配置组序列化与旧版 JSON 迁移 |
 | [`app/src/main/java/top/aaa000111/maid/provider/LlmProviderModelFetcher.kt`](../app/src/main/java/top/aaa000111/maid/provider/LlmProviderModelFetcher.kt) | 经 `KtorModelHttpTransport` 实时向服务商请求模型列表，并解析 `contextLength`、`supportsVision`、`supportsTools`、`supportsReasoning` 动态元数据 |
 | [`app/src/main/java/top/aaa000111/maid/provider/ReasoningContentSupport.kt`](../app/src/main/java/top/aaa000111/maid/provider/ReasoningContentSupport.kt) | 面向 OpenAI 兼容思考模式接口的 Ktor 插件，按 `tool_call_id` 缓存并回填 `reasoning_content` |
-| [`app/src/main/java/top/aaa000111/maid/agent/ProotLlmApiEnv.kt`](../app/src/main/java/top/aaa000111/maid/agent/ProotLlmApiEnv.kt) | 通过 `LlmProviderRegistry.prootEnvSpec` 将已配置的 API Key（含自定义端点档案）按需注入 PRoot Linux 环境，并自动跳过非 API Key 服务商 |
+| [`app/src/main/java/top/aaa000111/maid/agent/ProotLlmApiEnv.kt`](../app/src/main/java/top/aaa000111/maid/agent/ProotLlmApiEnv.kt) | 通过 `LlmProviderRegistry.prootEnvSpec` 将已配置的 API Key（含自定义端点档案与 `MAID_LLM_MAIN_*` / `MAID_LLM_VISION_*` 变量）按需注入 PRoot Linux 环境，并自动跳过非 API Key 服务商 |
 
 ### 1.2 服务商集合解耦规则
 
@@ -117,7 +119,7 @@
 
 - **OAuth / OIDC 端点**：
   - Discovery：`https://auth.openai.com/.well-known/openid-configuration`
-  - JWKS：`https://auth.openai.com/.well-known/jwks.json`
+  - JWKS：`https://auth.openai.com/jwks.json`（以 Discovery 文档实际返回为准）
   - Authorization：`https://auth.openai.com/api/accounts/authorize`
   - Token：`https://auth.openai.com/api/accounts/oauth/token`
 - **动态注册与持久标识**：
@@ -133,32 +135,31 @@
   - 仅调用官方 `https://api.openai.com/v1/models` 与 `https://api.openai.com/v1/responses`；
   - 强制 `"store": false`、`"stream": true`，系统提示词使用顶层 `"instructions"`，不发送 `role: "system"`、`previous_response_id`、`temperature`、`top_p`、`max_output_tokens`；
   - 支持消费 `response.reasoning_summary_text.delta` / `done` 与 `reasoning` 完成项回调。
-  - 普通对话为每轮请求绑定公开摘要监听器，复用现有客户端、鉴权和角色强度。只有完整且一致的 `response.completed` 才能提交正文或释放工具批次。提前断流、仅有 `[DONE]`、缺失结束项和冲突的重复调用都会被拒绝。模型取消单独结束本轮。
+  - 主智能体循环为每轮请求绑定公开摘要监听器，复用现有客户端、鉴权和角色强度。只有完整且一致的 `response.completed` 才能提交正文或释放工具批次；提前断流、仅有 `[DONE]`、缺失结束项和冲突的重复调用都会被拒绝，`response.cancelled` 走模型取消。
 
 ---
 
 ## 4. 已落地的架构演进记录
 
-以下 6 项 P0–P2 架构改进均已完成并覆盖对应单元测试：
-
-| 优先级 | 演进项 | 落地位置与关键能力 |
+| 阶段 | 演进项 | 落地位置与关键能力 |
 | :--- | :--- | :--- |
-| **P0-1** | 插件化 `LlmProviderAdapter` + `LlmProviderRegistry` | [`LlmProviderRegistry.kt`](../app/src/main/java/top/aaa000111/maid/provider/LlmProviderRegistry.kt)，消除上层 6 处散落的 `when (provider.authType)` 分支 |
+| **P0-1** | 插件化 `LlmProviderAdapter` + `LlmProviderRegistry` | [`LlmProviderRegistry.kt`](../app/src/main/java/top/aaa000111/maid/provider/LlmProviderRegistry.kt)，消除上层散落的 `when (provider.authType)` 分支 |
 | **P0-2** | `ApiKeySpec?` 结构化凭据 + 多自定义端点档案 | [`LlmProvider.kt`](../app/src/main/java/top/aaa000111/maid/provider/LlmProvider.kt)、[`LlmKeyRepository.kt`](../app/src/main/java/top/aaa000111/maid/provider/LlmKeyRepository.kt)、[`ModelConfigRepository.kt`](../app/src/main/java/top/aaa000111/maid/provider/ModelConfigRepository.kt)、[`SettingsScreen.kt`](../app/src/main/java/top/aaa000111/maid/settings/SettingsScreen.kt)，支持添加/切换/删除多个 `CustomProviderProfile` 并透明兼容旧 `CUSTOM` 配置 |
-| **P1-1** | 执行器缓存自动失效与统一多角色回退 | [`AppRuntime.kt`](../app/src/main/java/top/aaa000111/maid/runtime/AppRuntime.kt)、[`ChatAgent.kt`](../app/src/main/java/top/aaa000111/maid/agent/ChatAgent.kt)，后台监听服务商可用性自动淘汰 `CachedRoleExecutor`，`resolveModelBinding` 在主角色失效时平滑回退至候选角色 |
+| **P1-1** | 执行器缓存自动失效与统一角色解析 | [`AppRuntime.kt`](../app/src/main/java/top/aaa000111/maid/runtime/AppRuntime.kt)、[`ChatAgent.kt`](../app/src/main/java/top/aaa000111/maid/agent/ChatAgent.kt)，后台监听服务商可用性自动淘汰 `CachedRoleExecutor` |
 | **P1-2** | 动态模型能力元数据感知 | [`ModelConfig.kt`](../app/src/main/java/top/aaa000111/maid/provider/ModelConfig.kt)、[`LlmProviderModelFetcher.kt`](../app/src/main/java/top/aaa000111/maid/provider/LlmProviderModelFetcher.kt)、[`ModelConfigRepository.kt`](../app/src/main/java/top/aaa000111/maid/provider/ModelConfigRepository.kt)，从 `/models` 提取上下文长度与视觉/工具/推理能力并在选择页与 Koog `LLModel` 生效 |
 | **P1-3** | 统一 Ktor + OkHttp 网络栈 & Responses API 思考摘要 | [`ProviderHttpClient.kt`](../app/src/main/java/top/aaa000111/maid/provider/ProviderHttpClient.kt)、[`ChatGptResponsesPromptExecutor.kt`](../app/src/main/java/top/aaa000111/maid/provider/ChatGptResponsesPromptExecutor.kt)，淘汰 `HttpURLConnection` 并支持 `reasoning_summary_text` 事件 |
 | **P2** | ChatGPT 登录体验与安全打磨 | Chrome Custom Tabs（[`SettingsScreen.kt`](../app/src/main/java/top/aaa000111/maid/settings/SettingsScreen.kt)）、JWKS RS256 本地验签（[`ChatGptAuth.kt`](../app/src/main/java/top/aaa000111/maid/provider/ChatGptAuth.kt)）与「清除数据」独立 ChatGPT 会话卡片 |
+| **0.6.0** | 双角色统一与自动多模态视觉路由 | [`ModelConfig.kt`](../app/src/main/java/top/aaa000111/maid/provider/ModelConfig.kt)、[`ModelConfigRepository.kt`](../app/src/main/java/top/aaa000111/maid/provider/ModelConfigRepository.kt)、[`ModelConfigGroup.kt`](../app/src/main/java/top/aaa000111/maid/provider/ModelConfigGroup.kt)、[`AppRuntime.kt`](../app/src/main/java/top/aaa000111/maid/runtime/AppRuntime.kt)，合并为 `MAIN` + `VISION` 并支持旧版数据迁移与自动多模态路由 |
 
 ---
 
 ## 5. 按角色控制思考强度
 
 - `RoleModelSelection.reasoningEffort` 随角色配置存入 DataStore；缺失或未知值按 `DEFAULT` 读取。`RoleModelHistory` 按角色、具体端点和模型保存历史；切回服务商恢复最近使用的模型，切回模型恢复其强度，首次选择使用默认。
-- 设置页使用四角色表单保存具名配置组。旧版角色配置作为默认组读取。聊天输入区只有一个配置组选单，`activateModelGroup` 在同一次 DataStore 事务中保存当前组并切换四个角色及活动组 ID。配置组保存服务商引用、模型、强度与能力快照，凭据仍由原服务商和端点管理。
+- 设置页使用双角色表单（`ModelRole.MAIN` + `ModelRole.VISION`）保存具名配置组。旧版角色配置和历史配置组 JSON 在读取时自动向后兼容迁移并合并去重历史。聊天输入区只有一个配置组选单，`activateModelGroup` 在同一次 DataStore 事务中保存当前组并切换两个角色及活动组 ID。配置组保存服务商引用、模型、强度与能力快照，凭据仍由原服务商和端点管理。
 - `AppRuntime.resolveModelBinding` 使用实际命中角色的配置包装原始缓存执行器，`ReasoningPromptExecutor` 在同步、流式、多候选调用前更新请求参数。缓存保留原始执行器，避免角色之间污染。
 - OpenAI 兼容端点和 DeepSeek 使用 `reasoning_effort`，ChatGPT Responses 和 OpenRouter 使用 `reasoning.effort`，Anthropic 使用 `output_config.effort`，Gemini 使用 `generationConfig.thinkingConfig.thinkingLevel`。ChatGPT 执行器从额外属性中提取白名单内的强度。
-- [普通对话适配](../app/src/main/java/top/aaa000111/maid/agent/loop/provider/README.md) 预先选择调用方式。ChatGPT 继续使用 Responses SSE。带工具的 Gemini 请求和显式设置强度的非 ChatGPT 角色使用完整响应，避免当前 Koog 流式封装遗漏声明或强度。不会在部分响应后改用另一种调用重发。
+- [主智能体循环模型适配](../app/src/main/java/top/aaa000111/maid/agent/loop/provider/README.md) 预先选择调用方式。ChatGPT 继续使用 Responses SSE。带工具的 Gemini 请求和显式设置强度的非 ChatGPT 角色使用完整响应，避免当前 Koog 流式封装遗漏声明或强度。
 - 未设置强度时省略保存字段，角色绑定保留原始执行器。旧配置中的 `default` 仍按未设置读取。显式选择等级时会省略 temperature。
 - Koog 的部分客户端把额外属性包装在 `additional_properties` 或 `additionalProperties` 中。`ReasoningContentPlugin` 在发送前调用 `normalizeReasoningRequest`，将有效的档位字段移到各 API 要求的位置，同时保留 `reasoning_content` 回填。
 - 选单在模型选定后提供对应协议的手动档位，实际可用值由服务商校验。

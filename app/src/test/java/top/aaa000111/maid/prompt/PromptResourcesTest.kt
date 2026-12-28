@@ -9,7 +9,6 @@ class PromptResourcesTest {
         val paths = listOf(
             "chat/system.md",
             "chat/session_title.md",
-            "planner/system.md",
             "device/system.md",
             "display/system.md",
             "linux/system.md",
@@ -19,15 +18,6 @@ class PromptResourcesTest {
             "skill/usage.md",
             "skill/recommended_intro.md",
             "skill/activated_intro.md",
-            "planner/delegate_device.md",
-            "planner/delegate_linux.md",
-            "planner/cloud_api_allowed.md",
-            "planner/cloud_api_disabled.md",
-            "planner/delegate_research.md",
-            "planner/async_tasks.md",
-            "planner/direct_images.md",
-            "planner/vision_tool.md",
-            "planner/step_budget.md",
             "device/direct_images.md",
             "device/vision_tool.md",
             "device/screenshot_fallback.md",
@@ -55,9 +45,6 @@ class PromptResourcesTest {
             "chat/user_files_header.md",
             "chat/attachment_pool.md",
             "chat/persona_intro.md",
-            "rag/usage.md",
-            "rag/hint_intro.md",
-            "rag/explicit_intro.md",
         )
         paths.forEach { path ->
             assertTrue("Bundled prompt must not be blank: $path", PromptResources.read(path).isNotBlank())

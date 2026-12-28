@@ -1,19 +1,17 @@
 package top.aaa000111.maid.chat
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
-import top.aaa000111.maid.learning.LearningRuntime
-import top.aaa000111.maid.learning.TaskRecorder
-import top.aaa000111.maid.learning.TaskExecutionContext
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,26 +19,30 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import top.aaa000111.maid.R
-import top.aaa000111.maid.agent.ChatAgentManager
 import top.aaa000111.maid.agent.ChatAgent
+import top.aaa000111.maid.agent.ChatAgentManager
 import top.aaa000111.maid.agent.loop.ConversationTurn
-import top.aaa000111.maid.agent.loop.HistoryRequest
-import top.aaa000111.maid.agent.loop.guard.ToolApprovalId
+import top.aaa000111.maid.agent.loop.guard.ApprovalRequest
+import top.aaa000111.maid.agent.loop.persistence.SnapshotRole
 import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiPhase
 import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiSnapshot
 import top.aaa000111.maid.agent.loop.presentation.AgentLoopUiSource
 import top.aaa000111.maid.agent.loop.provider.ModelProviderException
+import top.aaa000111.maid.agent.loop.subagent.SubagentUiState
+import top.aaa000111.maid.learning.LearningRuntime
+import top.aaa000111.maid.learning.TaskExecutionContext
+import top.aaa000111.maid.learning.TaskRecorder
 import top.aaa000111.maid.provider.LlmProvider
 import top.aaa000111.maid.provider.LlmProviderRegistry
 import top.aaa000111.maid.provider.ModelConfigRepository
 import top.aaa000111.maid.provider.ModelRole
 import top.aaa000111.maid.provider.ProviderAvailability
-import top.aaa000111.maid.rag.ChatRagManager
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 负责验证普通模型（[ModelRole.MAIN]）及 API Key 是否已就绪的前置检查结果。
+ * 负责验证主模型（[ModelRole.MAIN]）及凭据是否已就绪的前置检查结果。
  */
 sealed interface ChatModelAvailability {
     data object Ready : ChatModelAvailability
@@ -55,7 +57,8 @@ fun interface ChatModelAvailabilityChecker {
  * 独立的后台对话任务调度器：
  * 1. 持有独立线程池调度器与 [SupervisorJob] 协程作用域，完全脱离 `Activity` / `ChatViewModel.viewModelScope` 生命周期；
  * 2. 统一管理应用级 [ChatSession] 列表及每个会话的后台运行状态；
- * 3. 输入框确认后的模型信息处理提交到此处异步执行，并通过 `session.input` / `session.output` 与 GUI 交互；
+ * 3. 所有用户输入与定时任务统一经由 [ConversationTurn] + LyraLab `AgentLoop` 执行，支持流式输出、
+ *    `Yielding` 中途补充输入、失败重试、断点恢复、统一审批队列与子代理管理；
  * 4. 切换或新建 GUI 会话不会中断任何正在后台执行的会话任务。
  */
 class ChatTaskDispatcher(
@@ -74,9 +77,12 @@ class ChatTaskDispatcher(
     private val executionScope = CoroutineScope(scopeJob + workerDispatcher)
 
     private val sessionLock = Any()
-    private class ActiveTurn(val job: Job, val conversation: ConversationTurn?)
+    private class ActiveTurn(val job: Job, val conversation: ConversationTurn)
     private val activeTurns = mutableMapOf<String, ActiveTurn>()
+    private val retryableTurns = mutableMapOf<String, ConversationTurn>()
     private val noSnapshot = MutableStateFlow<AgentLoopUiSnapshot?>(null).asStateFlow()
+    private val noApproval = MutableStateFlow<ApprovalRequest?>(null).asStateFlow()
+    private val noSubagents = MutableStateFlow<List<SubagentUiState>>(emptyList()).asStateFlow()
     private val sessionCounter = AtomicInteger(0)
 
     private val _sessions = MutableStateFlow<List<ChatSession>>(emptyList())
@@ -177,11 +183,15 @@ class ChatTaskDispatcher(
         defaultTitlePrefix: String = ChatSession.DEFAULT_TITLE,
     ): ChatSession {
         stopSession(sessionId)
+        val disposedRetry: ConversationTurn?
         synchronized(sessionLock) {
+            disposedRetry = retryableTurns.remove(sessionId)
+            val target = findSession(sessionId)
+            target?.approvalQueue?.cancelAll()
+            target?.taskStore?.cancel()
             val remaining = _sessions.value.filterNot { it.id == sessionId }
             sessionStore?.deleteSession(sessionId)
             SessionAttachmentStorage.deleteSessionInternalFiles(sessionId)
-            ChatRagManager.enqueueDeleteSession(sessionId)
             if (remaining.isEmpty()) {
                 val fallback = createManagedSession(
                     title = defaultTitlePrefix,
@@ -191,6 +201,9 @@ class ChatTaskDispatcher(
                 _sessions.value = listOf(fallback)
                 persistSession(fallback.toPersistedSnapshot())
                 sessionStore?.setActiveSessionId(fallback.id)
+                if (disposedRetry != null) {
+                    executionScope.launch { disposedRetry.dispose() }
+                }
                 return fallback
             }
             _sessions.value = remaining
@@ -198,6 +211,9 @@ class ChatTaskDispatcher(
             val nextPreferred = remaining.first()
             if (currentActiveId == null || currentActiveId == sessionId) {
                 sessionStore?.setActiveSessionId(nextPreferred.id)
+            }
+            if (disposedRetry != null) {
+                executionScope.launch { disposedRetry.dispose() }
             }
             return nextPreferred
         }
@@ -214,10 +230,16 @@ class ChatTaskDispatcher(
             existingIds = _sessions.value.map { it.id }
         }
         existingIds.forEach { id -> stopSession(id) }
+        val toDispose: List<ConversationTurn>
         synchronized(sessionLock) {
+            toDispose = retryableTurns.values.toList()
+            retryableTurns.clear()
+            _sessions.value.forEach { session ->
+                session.approvalQueue.cancelAll()
+                session.taskStore.cancel()
+            }
             SessionAttachmentStorage.deleteAllSessionsInternalFiles(existingIds)
             sessionStore?.clearAllSessions()
-            ChatRagManager.enqueueClearAll()
             sessionCounter.set(1)
             val fresh = createManagedSession(
                 title = defaultTitlePrefix,
@@ -226,6 +248,9 @@ class ChatTaskDispatcher(
             _sessions.value = listOf(fresh)
             persistSession(fresh.toPersistedSnapshot())
             sessionStore?.setActiveSessionId(fresh.id)
+            if (toDispose.isNotEmpty()) {
+                executionScope.launch { toDispose.forEach { it.dispose() } }
+            }
             return fresh
         }
     }
@@ -256,7 +281,6 @@ class ChatTaskDispatcher(
             _sessions.value = restored
             sessionCounter.set(restored.size)
         }
-        ChatRagManager.enqueueBackfill(persisted)
     }
 
     private fun createManagedSession(
@@ -272,7 +296,6 @@ class ChatTaskDispatcher(
     private fun persistSession(snapshot: PersistedChatSession) {
         val store = sessionStore ?: return
         synchronized(sessionLock) {
-            // 回调可能由不同协程发出，始终保存当前快照并跳过已删除的会话。
             val session = findSession(snapshot.id) ?: return
             store.enqueueSave(session.toPersistedSnapshot())
         }
@@ -285,11 +308,18 @@ class ChatTaskDispatcher(
     override fun snapshots(sessionId: String): StateFlow<AgentLoopUiSnapshot?> =
         findSession(sessionId)?.loopSnapshots ?: noSnapshot
 
-    internal fun historyRequest(sessionId: String): StateFlow<HistoryRequest?>? =
-        findSession(sessionId)?.historyRequest?.asStateFlow()
+    fun pendingApproval(sessionId: String): StateFlow<ApprovalRequest?> =
+        findSession(sessionId)?.approvalQueue?.pendingRequest ?: noApproval
 
-    internal fun decideHistoryRequest(id: ToolApprovalId, approved: Boolean): Boolean = synchronized(sessionLock) {
-        activeTurns[id.sessionId]?.conversation?.approval?.decide(id, approved) == true
+    fun respondApproval(sessionId: String, requestId: UUID, approved: Boolean): Boolean =
+        findSession(sessionId)?.approvalQueue?.respond(requestId, approved) == true
+
+    fun subagents(sessionId: String): StateFlow<List<SubagentUiState>> =
+        findSession(sessionId)?.subagents ?: noSubagents
+
+    fun cancelSubagent(sessionId: String, taskId: String): Boolean {
+        val active = synchronized(sessionLock) { activeTurns[sessionId] } ?: return false
+        return active.conversation.cancelSubagent(taskId)
     }
 
     fun isSessionGenerating(sessionId: String): Boolean {
@@ -300,27 +330,22 @@ class ChatTaskDispatcher(
         return _runningSessionIds.value.isNotEmpty()
     }
 
-    /** The normal Send button. No prompt, provider output or tool error can switch to task mode. */
-    fun submitMessage(session: ChatSession, input: UserInput): Boolean =
-        submit(session, input, ordinary = true)
+    fun isSessionYielding(sessionId: String): Boolean {
+        return synchronized(sessionLock) { activeTurns[sessionId]?.conversation?.isYielding() == true }
+    }
 
-    /** Existing task entry, including explicitly selected tasks and scheduled callers. */
-    fun submitInput(session: ChatSession, input: UserInput): Boolean =
-        submit(session, input, ordinary = false)
+    /** 统一的主 AI 发送入口（替代旧的普通对话/任务模式分流）。 */
+    fun submitMessage(session: ChatSession, input: UserInput): Boolean = submitUnified(session, input)
 
-    /**
-     * 将输入框确认的用户输入提交至独立后台线程调度器处理。
-     *
-     * - 若当前会话存在待用户回答的 [Question] 或处于 [ChatSessionState.Planning] 规划态，
-     *   会直接在独立调度器上投递输入（不受当前会话生成中状态阻塞：提问直接响应回调，规划态则暂存并在下个检查点接收）；
-     * - 否则为该会话启动独立后台执行任务，通过 [ChatSession.input] 与 [ChatSession.output] / `outputMarkdown` 完成交互。
-     */
-    private fun submit(session: ChatSession, input: UserInput, ordinary: Boolean): Boolean {
-        if (!scopeJob.isActive || (ordinary && findSession(session.id) !== session)) return false
+    /** 兼容旧调用方（含 `ScheduledTaskExecutor` 与单测），统一路由到同一主 AI 循环。 */
+    fun submitInput(session: ChatSession, input: UserInput): Boolean = submitUnified(session, input)
+
+    private fun submitUnified(session: ChatSession, input: UserInput): Boolean {
+        if (!scopeJob.isActive) return false
         val normalized = input.normalized()
         if (normalized.isBlank) return false
 
-        if (session.hasPendingQuestion() || session.isPlanning()) {
+        if (session.hasPendingQuestion()) {
             executionScope.launch {
                 runCatching {
                     suspend fun deliver() = session.inputForTurn(
@@ -339,19 +364,46 @@ class ChatTaskDispatcher(
             return true
         }
 
+        // If the active run is currently Yielding on wait/yield, wake it with the new user input
+        // without interrupting running background subagents or async tasks.
+        val yieldingTurn = synchronized(sessionLock) {
+            activeTurns[session.id]?.conversation?.takeIf { it.isYielding() }
+        }
+        if (yieldingTurn != null) {
+            executionScope.launch {
+                val userItem = session.recordUserInput(normalized)
+                currentCoroutineContext()[TaskExecutionContext]?.recordInput("YIELD_WAKE_INPUT", userItem.id)
+                val attachments = runCatching {
+                    agentManager.resolveWakeAttachments(session, normalized)
+                }.getOrDefault(emptyList())
+                val wakeText = normalized.text.ifBlank { "（用户发送了补充附件）" }
+                yieldingTurn.wakeWithInput(wakeText, attachments)
+            }
+            return true
+        }
+
+        val previousRetry: ConversationTurn?
         synchronized(sessionLock) {
             if (!scopeJob.isActive || session.id in activeTurns) return false
-            if (ordinary && findSession(session.id) !== session) return false
-            lateinit var active: ActiveTurn
-            val conversation = if (ordinary) ConversationTurn(session) { action ->
+            if (_sessions.value.isNotEmpty() && findSession(session.id) !== session) {
+                // Allow standalone test sessions not registered in _sessions, reject deleted sessions
+                // only if another session with the same id exists.
+                if (_sessions.value.any { it.id == session.id }) return false
+            }
+            previousRetry = retryableTurns.remove(session.id)
+            lateinit var conversation: ConversationTurn
+            conversation = ConversationTurn(session) { action ->
                 synchronized(sessionLock) {
-                    if (activeTurns[session.id] === active && active.job.isActive) {
+                    val current = activeTurns[session.id]
+                    if (current != null && current.conversation === conversation && current.job.isActive) {
                         action()
                         true
                     } else false
                 }
-            } else null
+            }
+            lateinit var active: ActiveTurn
             val launchedJob = executionScope.launch(start = CoroutineStart.LAZY) {
+                previousRetry?.dispose()
                 var terminal = AgentLoopUiPhase.Failed
                 try {
                     val shouldGenerateTitle = sessionTitleGenerator != null &&
@@ -387,39 +439,194 @@ class ChatTaskDispatcher(
                 } catch (e: Throwable) {
                     synchronized(sessionLock) {
                         if (activeTurns[session.id] === active) {
-                            val message = if (conversation == null) {
-                                "对话请求失败：${e.message ?: "未知错误"}"
-                            } else {
-                                val kind = generateSequence(e) { it.cause }.take(8)
-                                    .filterIsInstance<ModelProviderException>().firstOrNull()?.kind
-                                conversationFailure?.invoke(kind) ?: (kind ?: ModelProviderException.Kind.Provider).name
-                            }
+                            val message = formatFailureMessage(e)
                             session.appendSystemNotice(message, isError = true)
                         }
                     }
                 } finally {
-                    synchronized(sessionLock) {
+                    val shouldDispose = synchronized(sessionLock) {
                         if (activeTurns.remove(session.id, active)) {
-                            conversation?.finish(terminal)
+                            val keepRetry = terminal == AgentLoopUiPhase.Failed && conversation.canRetry()
+                            if (keepRetry) {
+                                retryableTurns[session.id] = conversation
+                            } else {
+                                conversation.finish(terminal)
+                            }
                             _runningSessionIds.update { it - session.id }
+                            !keepRetry
+                        } else {
+                            true
                         }
+                    }
+                    if (shouldDispose) {
+                        conversation.disposeResourcesOnly()
                     }
                 }
             }
 
             active = ActiveTurn(launchedJob, conversation)
             activeTurns[session.id] = active
-            if (conversation == null) {
-                session.loopStatus.value = null
-                session.setAgentSnapshot(null)
-            } else {
-                conversation.start()
-            }
+            conversation.start()
             if (activeTurns[session.id] === active) {
                 _runningSessionIds.update { it + session.id }
                 launchedJob.start()
             }
             return true
+        }
+    }
+
+    /** Retry the last failed retryable turn without duplicating user input or committed tool batches. */
+    fun retrySession(sessionId: String): Boolean {
+        val session = findSession(sessionId) ?: return false
+        synchronized(sessionLock) {
+            if (!scopeJob.isActive || sessionId in activeTurns) return false
+            val savedTurn = retryableTurns.remove(sessionId)?.takeIf { it.canRetry() } ?: return false
+            lateinit var active: ActiveTurn
+            val launchedJob = executionScope.launch(start = CoroutineStart.LAZY) {
+                var terminal = AgentLoopUiPhase.Failed
+                try {
+                    val reply = withTaskEvidence(sessionId) {
+                        val availability = availabilityChecker.checkAvailability()
+                        currentCoroutineContext().ensureActive()
+                        if (availability is ChatModelAvailability.Unavailable) {
+                            session.appendSystemNotice(message = availability.noticeMessage, isError = true)
+                            return@withTaskEvidence null
+                        }
+                        agentManager.retryConversation(session, savedTurn)
+                    }
+                    if (reply != null) terminal = AgentLoopUiPhase.Completed
+                } catch (e: CancellationException) {
+                    terminal = AgentLoopUiPhase.Cancelled
+                    throw e
+                } catch (e: Throwable) {
+                    synchronized(sessionLock) {
+                        if (activeTurns[sessionId] === active) {
+                            session.appendSystemNotice(formatFailureMessage(e), isError = true)
+                        }
+                    }
+                } finally {
+                    val shouldDispose = synchronized(sessionLock) {
+                        if (activeTurns.remove(sessionId, active)) {
+                            val keepRetry = terminal == AgentLoopUiPhase.Failed && savedTurn.canRetry()
+                            if (keepRetry) {
+                                retryableTurns[sessionId] = savedTurn
+                            } else {
+                                savedTurn.finish(terminal)
+                            }
+                            _runningSessionIds.update { it - sessionId }
+                            !keepRetry
+                        } else {
+                            true
+                        }
+                    }
+                    if (shouldDispose) {
+                        savedTurn.disposeResourcesOnly()
+                    }
+                }
+            }
+            active = ActiveTurn(launchedJob, savedTurn)
+            activeTurns[sessionId] = active
+            _runningSessionIds.update { it + sessionId }
+            launchedJob.start()
+            return true
+        }
+    }
+
+    /** Resume a restored interrupted session (`resumePending == true`). */
+    fun resumeSession(sessionId: String): Boolean {
+        val session = findSession(sessionId) ?: return false
+        val savedSnapshot = session.snapshot().agentSnapshot?.takeIf { it.resumePending } ?: return false
+        val resumeText = savedSnapshot.messages.lastOrNull { it.role == SnapshotRole.USER }?.text
+            ?: session.items.lastOrNull { it is ChatItem.UserMessage }?.let { (it as ChatItem.UserMessage).content }
+            ?: "继续执行上次中断的任务。"
+        if (resumeText.isBlank()) return false
+
+        synchronized(sessionLock) {
+            if (!scopeJob.isActive || sessionId in activeTurns) return false
+            val previousRetry = retryableTurns.remove(sessionId)
+            lateinit var active: ActiveTurn
+            val conversation = ConversationTurn(session) { action ->
+                synchronized(sessionLock) {
+                    if (activeTurns[sessionId] === active && active.job.isActive) {
+                        action()
+                        true
+                    } else false
+                }
+            }
+            val launchedJob = executionScope.launch(start = CoroutineStart.LAZY) {
+                previousRetry?.dispose()
+                var terminal = AgentLoopUiPhase.Failed
+                try {
+                    val reply = withTaskEvidence(sessionId) {
+                        val availability = availabilityChecker.checkAvailability()
+                        currentCoroutineContext().ensureActive()
+                        if (availability is ChatModelAvailability.Unavailable) {
+                            session.appendSystemNotice(message = availability.noticeMessage, isError = true)
+                            return@withTaskEvidence null
+                        }
+                        agentManager.chatWithDetails(
+                            input = UserInput(text = resumeText),
+                            session = session,
+                            conversation = conversation,
+                            restoredSnapshot = savedSnapshot,
+                        )
+                    }
+                    if (reply != null) terminal = AgentLoopUiPhase.Completed
+                } catch (e: CancellationException) {
+                    terminal = AgentLoopUiPhase.Cancelled
+                    throw e
+                } catch (e: Throwable) {
+                    synchronized(sessionLock) {
+                        if (activeTurns[sessionId] === active) {
+                            session.appendSystemNotice(formatFailureMessage(e), isError = true)
+                        }
+                    }
+                } finally {
+                    val shouldDispose = synchronized(sessionLock) {
+                        if (activeTurns.remove(sessionId, active)) {
+                            val keepRetry = terminal == AgentLoopUiPhase.Failed && conversation.canRetry()
+                            if (keepRetry) {
+                                retryableTurns[sessionId] = conversation
+                            } else {
+                                conversation.finish(terminal)
+                            }
+                            _runningSessionIds.update { it - sessionId }
+                            !keepRetry
+                        } else {
+                            true
+                        }
+                    }
+                    if (shouldDispose) {
+                        conversation.disposeResourcesOnly()
+                    }
+                }
+            }
+            active = ActiveTurn(launchedJob, conversation)
+            activeTurns[sessionId] = active
+            conversation.start()
+            _runningSessionIds.update { it + sessionId }
+            launchedJob.start()
+            return true
+        }
+    }
+
+    fun dismissResume(sessionId: String) {
+        val session = findSession(sessionId) ?: return
+        synchronized(sessionLock) {
+            if (sessionId in activeTurns) return
+            session.clearResumePending()
+        }
+    }
+
+    private fun formatFailureMessage(e: Throwable): String {
+        val kind = generateSequence(e) { it.cause }.take(8)
+            .filterIsInstance<ModelProviderException>().firstOrNull()?.kind
+        return if (conversationFailure != null && kind != null) {
+            conversationFailure.invoke(kind)
+        } else if (conversationFailure != null && e is ModelProviderException) {
+            conversationFailure.invoke(e.kind)
+        } else {
+            "对话请求失败：${e.message ?: kind?.name ?: "未知错误"}"
         }
     }
 
@@ -437,7 +644,6 @@ class ChatTaskDispatcher(
             synchronized(sessionLock) {
                 if (findSession(session.id) === session) {
                     session.applyGeneratedTitle(title)
-                    ChatRagManager.enqueueIndexSession(session.toPersistedSnapshot())
                 }
             }
         }
@@ -448,16 +654,10 @@ class ChatTaskDispatcher(
         return if (recorder != null) recorder.run(sessionId, block = block) else block()
     }
 
-    /**
-     * 等待指定会话当前活跃的后台模型任务执行完毕（若当前未在执行则立即返回）。
-     */
     suspend fun awaitActiveTurn(sessionId: String) {
         synchronized(sessionLock) { activeTurns[sessionId]?.job }?.join()
     }
 
-    /**
-     * 仅取消指定会话正在进行的后台模型任务，不影响其他会话。
-     */
     fun stopSession(sessionId: String) = stopTurn(sessionId, expectedRunId = null)
 
     override fun stop(sessionId: String, runId: Long) = stopTurn(sessionId, expectedRunId = runId)
@@ -467,11 +667,11 @@ class ChatTaskDispatcher(
             val current = activeTurns[sessionId] ?: return
             if (expectedRunId != null) {
                 val state = snapshots(sessionId).value ?: return
-                if (current.conversation == null || !state.canStop || state.round?.runId != expectedRunId) return
+                if (!state.canStop || state.round?.runId != expectedRunId) return
             }
             activeTurns.remove(sessionId)
-            current.conversation?.stop()
-            current.conversation?.finish(AgentLoopUiPhase.Cancelled)
+            current.conversation.stop()
+            current.conversation.finish(AgentLoopUiPhase.Cancelled)
             _runningSessionIds.update { it - sessionId }
             current
         }
@@ -481,6 +681,15 @@ class ChatTaskDispatcher(
     fun shutdown() {
         executionScope.cancel()
         synchronized(sessionLock) { activeTurns.keys.toList() }.forEach(::stopSession)
+        val pendingRetries = synchronized(sessionLock) {
+            val list = retryableTurns.values.toList()
+            retryableTurns.clear()
+            list
+        }
+        pendingRetries.forEach { turn ->
+            turn.disposeSync()
+            CoroutineScope(Dispatchers.IO).launch { turn.dispose() }
+        }
         if (ownsWorkerDispatcher) {
             val closeable = workerDispatcher as? ExecutorCoroutineDispatcher
             if (closeable != null) {
@@ -521,7 +730,7 @@ internal class DefaultChatModelAvailabilityChecker(
         if (availability is ProviderAvailability.Unavailable) {
             val providerName = providerDisplayNameResolver(provider)
             val message = if (provider.usesApiKey) {
-                "对话模型所属服务商（$providerName）尚未配置 API Key，请先前往设置页面添加密钥。"
+                "普通模型所属服务商（$providerName）尚未配置 API Key，请先前往设置页面添加密钥。"
             } else {
                 availability.reason
             }
@@ -555,7 +764,6 @@ object ChatBackgroundRuntime {
         ChatSessionRepository.init(appContext)
         synchronized(this) {
             val existing = dispatcherInstance
-            // 尚未创建调度器，或仅创建了空的临时默认实例时，初始化带本地化服务商名称的正式实例
             if (existing == null || (existing.sessions.value.isEmpty() && !existing.isAnyGenerating())) {
                 existing?.shutdown()
                 dispatcherInstance = createRuntimeDispatcher(appContext)

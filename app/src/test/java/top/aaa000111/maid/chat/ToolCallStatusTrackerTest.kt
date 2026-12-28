@@ -19,7 +19,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -30,8 +30,6 @@ import org.junit.Test
 import top.aaa000111.maid.agent.ChatAgent
 import top.aaa000111.maid.agent.waitForAgentTask
 import top.aaa000111.maid.agent.DeviceActionAgent
-import top.aaa000111.maid.agent.PlannerAgent
-import top.aaa000111.maid.agent.PlannerLifecycleManager
 import top.aaa000111.maid.androidtool.AndroidPrivilege
 import top.aaa000111.maid.androidtool.AndroidToolSet
 import top.aaa000111.maid.androidtool.AndroidToolsetDispatcher
@@ -64,7 +62,20 @@ class ToolCallStatusTrackerTest {
             prompt: Prompt,
             model: LLModel,
             tools: List<ToolDescriptor>,
-        ): Flow<StreamFrame> = emptyFlow()
+        ): Flow<StreamFrame> = flow {
+            val responses = responder(prompt, tools)
+            var finishReason = "stop"
+            for (resp in responses) {
+                when (resp) {
+                    is Message.Assistant -> if (resp.content.isNotEmpty()) emit(StreamFrame.Append(resp.content))
+                    is Message.Tool.Call -> {
+                        finishReason = "tool_calls"
+                        emit(StreamFrame.ToolCall(resp.id, resp.tool, resp.content))
+                    }
+                }
+            }
+            emit(StreamFrame.End(finishReason, ResponseMetaInfo.Empty))
+        }
 
         override suspend fun moderate(
             prompt: Prompt,
@@ -142,7 +153,7 @@ class ToolCallStatusTrackerTest {
             provider = LlmProvider.OPENAI,
             toolRegistry = ToolRegistry { tools(demoTools) },
             enableMemory = false,
-            autoSaveMemory = false,
+            enableSubagents = false,
         )
 
         val chatDeferred = async {
@@ -172,7 +183,7 @@ class ToolCallStatusTrackerTest {
     }
 
     @Test
-    fun asyncPlannerAndDeviceTasksTrackSubmissionWaitersAndActualOperation() = runBlocking {
+    fun asyncDeviceTasksTrackSubmissionWaitersAndActualOperationDirectlyFromMainAgent() = runBlocking {
         val enteredTapGate = CompletableDeferred<Unit>()
         val releaseTapGate = CompletableDeferred<Unit>()
         val tapToolSet = SuspendingDeviceTapToolSet(enteredTapGate, releaseTapGate)
@@ -210,53 +221,20 @@ class ToolCallStatusTrackerTest {
             safetyConfigProvider = { ModelSafetyConfig.BALANCED },
         )
 
-        var plannerStep = 0
-        val plannerExecutor = SuspendingPromptExecutor { prompt, _ ->
-            plannerStep += 1
-            if (plannerStep == 1) {
-                listOf(
-                    Message.Tool.Call(
-                        id = "plan_dev_1",
-                        tool = "executeDeviceTask",
-                        content = """{"task":"点击屏幕中央按钮"}""",
-                        metaInfo = ResponseMetaInfo.Empty,
-                    ),
-                )
-            } else if (plannerStep == 2) {
-                waitForAgentTask(prompt, "waitDeviceTask")
-            } else {
-                listOf(
-                    Message.Tool.Call(
-                        id = "plan_finish_1",
-                        tool = "finish",
-                        content = """{"action":"final_exit","summary":"点击任务已完成"}""",
-                        metaInfo = ResponseMetaInfo.Empty,
-                    ),
-                )
-            }
-        }
-        val plannerAgent = PlannerAgent(
-            promptExecutor = plannerExecutor,
-            model = testModel,
-            deviceActionAgent = deviceActionAgent,
-            directImageInputProvider = { true },
-        )
-        val lifecycleManager = PlannerLifecycleManager(plannerAgent = plannerAgent)
-
         var chatStep = 0
         val chatExecutor = SuspendingPromptExecutor { prompt, _ ->
             chatStep += 1
             if (chatStep == 1) {
                 listOf(
                     Message.Tool.Call(
-                        id = "chat_plan_1",
-                        tool = "planAndExecuteTask",
-                        content = """{"goal":"帮我点击屏幕按钮"}""",
+                        id = "chat_dev_1",
+                        tool = "executeDeviceTask",
+                        content = """{"task":"点击屏幕中央按钮"}""",
                         metaInfo = ResponseMetaInfo.Empty,
                     ),
                 )
             } else if (chatStep == 2) {
-                waitForAgentTask(prompt, "waitPlannerTask")
+                waitForAgentTask(prompt, "waitDeviceTask")
             } else {
                 listOf(
                     Message.Assistant(
@@ -272,32 +250,31 @@ class ToolCallStatusTrackerTest {
             promptExecutor = chatExecutor,
             model = testModel,
             provider = LlmProvider.OPENAI,
-            plannerLifecycleManager = lifecycleManager,
+            deviceActionAgent = deviceActionAgent,
+            directImageInputProvider = { true },
             enableMemory = false,
-            autoSaveMemory = false,
+            enableSubagents = false,
         )
 
         val chatDeferred = async {
             chatAgent.chat(userMessage = "帮我点一下按钮", session = session)
         }
 
-        // 启动工具只负责提交；设备执行期间，上层明确等待各自的任务 ID。
+        // 主 AI 直接提交设备任务并等待其任务 ID，同时展示设备执行内部工具状态。
         try {
             withTimeout(3_000L) { enteredTapGate.await() }
-            val expectedActive = setOf("waitPlannerTask", "waitDeviceTask", "tap（点击屏幕）")
+            val expectedActive = setOf("waitDeviceTask（等待设备操作结果）", "tap（点击屏幕）")
             withTimeout(3_000L) {
                 while (session.activeToolCalls.toSet() != expectedActive) delay(5)
             }
             assertEquals(session.activeToolCalls.last(), session.activeToolName)
             val runningTools = session.items.filterIsInstance<ChatItem.ToolStatusItem>()
-            assertEquals(5, runningTools.size)
-            assertTrue(runningTools.single { it.title == "调用工具：planAndExecuteTask（委托复杂任务规划）" }.isCompleted)
-            assertTrue(runningTools.single { it.title == "[规划] 调用工具：executeDeviceTask（执行设备操作任务）" }.isCompleted)
+            assertEquals(3, runningTools.size)
+            assertTrue(runningTools.single { it.title == "调用工具：executeDeviceTask（执行设备操作任务）" }.isCompleted)
             val tap = runningTools.single { it.title == "[设备执行] 调用工具：tap（点击屏幕）" }
             assertTrue(tap.detail.contains("x=320, y=640"))
             assertFalse(tap.isCompleted)
-            assertFalse(runningTools.single { it.title == "调用工具：waitPlannerTask" }.isCompleted)
-            assertFalse(runningTools.single { it.title == "[规划] 调用工具：waitDeviceTask" }.isCompleted)
+            assertFalse(runningTools.single { it.title == "调用工具：waitDeviceTask（等待设备操作结果）" }.isCompleted)
         } finally {
             releaseTapGate.complete(Unit)
         }
@@ -308,8 +285,7 @@ class ToolCallStatusTrackerTest {
         assertTrue(session.activeToolCalls.isEmpty())
 
         val completedTools = session.items.filterIsInstance<ChatItem.ToolStatusItem>()
-        assertEquals(6, completedTools.size)
+        assertEquals(3, completedTools.size)
         assertTrue(completedTools.all { it.isCompleted })
-        assertEquals(1, completedTools.count { it.title == "[规划] 调用工具：finish（推进/完成规划检查点）" })
     }
 }

@@ -59,6 +59,9 @@ fun ChatMessageList(
     onConfirmPermissionRequest: (String) -> Unit = {},
     onRequestPrivilege: (AndroidPrivilege) -> Unit = {},
     onOpenFile: ((attachmentId: String?, fileName: String, uri: String, fallbackUri: String) -> Unit)? = null,
+    onRetry: (() -> Unit)? = null,
+    onResume: (() -> Unit)? = null,
+    onDismissResume: (() -> Unit)? = null,
     loopStatus: AgentLoopUiSnapshot = legacyLoopStatus(
         sessionId = "",
         items = items,
@@ -89,7 +92,7 @@ fun ChatMessageList(
     val streamingItem = (last as? ChatItem.AssistantMessage)?.takeIf { it.isStreaming }
     val preview = loopStatus.previewMessage(last)
     val extraPreview = preview?.takeIf { streamingItem == null }
-    val hasStatus = loopStatus.phase != AgentLoopUiPhase.Idle
+    val hasStatus = loopStatus.phase != AgentLoopUiPhase.Idle || loopStatus.canRetry || loopStatus.resumePending
     val tail = items.lastIndex + (if (hasStatus) 1 else 0) + (if (extraPreview != null) 1 else 0)
     var followTail by remember { mutableStateOf(true) }
     val dragging by listState.interactionSource.collectIsDraggedAsState()
@@ -185,6 +188,9 @@ fun ChatMessageList(
                     sessionState = sessionState,
                     activeToolName = activeToolName,
                     waitingForApproval = waitingForApproval,
+                    onRetry = onRetry,
+                    onResume = onResume,
+                    onDismissResume = onDismissResume,
                 )
             }
         }

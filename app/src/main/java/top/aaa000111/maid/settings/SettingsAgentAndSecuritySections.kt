@@ -1144,24 +1144,17 @@ internal fun AgentStepsContent(
     uiState: SettingsUiState,
     contentPadding: PaddingValues,
     onChatStepInputChanged: (String) -> Unit,
-    onPlannerStepInputChanged: (String) -> Unit,
-    onPlannerCheckpointInputChanged: (String) -> Unit,
     onDeviceActionStepInputChanged: (String) -> Unit,
     onToggleCrossChatMemory: (Boolean) -> Unit,
+    onTriggerMemoryDreamNow: () -> Unit = {},
     onSaveAgentStepConfigs: () -> Unit,
     onResetAgentStepConfigs: () -> Unit,
 ) {
     val focusManager = LocalFocusManager.current
     val chatParsed = uiState.draftChatStepInput.toIntOrNull()
-    val plannerStepParsed = uiState.draftPlannerStepInput.toIntOrNull()
-    val plannerCheckpointParsed = uiState.draftPlannerCheckpointInput.toIntOrNull()
     val deviceParsed = uiState.draftDeviceActionStepInput.toIntOrNull()
 
     val isChatValid = chatParsed != null && chatParsed >= AgentStepConfig.MIN_AGENT_ITERATIONS
-    val isPlannerStepValid = plannerStepParsed != null &&
-        plannerStepParsed >= AgentStepConfig.MIN_AGENT_ITERATIONS
-    val isPlannerCheckpointValid = plannerCheckpointParsed != null &&
-        plannerCheckpointParsed >= AgentStepConfig.MIN_CHECKPOINTS
     val isDeviceValid = deviceParsed != null && deviceParsed >= AgentStepConfig.MIN_AGENT_ITERATIONS
 
     Column(
@@ -1216,6 +1209,42 @@ internal fun AgentStepsContent(
                     checked = uiState.savedAgentStepConfig.enableCrossChatMemory,
                     onCheckedChange = onToggleCrossChatMemory,
                 )
+                if (uiState.savedAgentStepConfig.enableCrossChatMemory) {
+                    val dream = uiState.dreamStatus
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.settings_memory_dream_title),
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            Text(
+                                text = if (dream.busy) {
+                                    stringResource(R.string.settings_memory_dream_status_running)
+                                } else {
+                                    stringResource(
+                                        R.string.settings_memory_dream_status_idle,
+                                        dream.pendingRecords,
+                                        dream.pendingNotes,
+                                        dream.revision,
+                                    )
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        FilledTonalButton(
+                            onClick = onTriggerMemoryDreamNow,
+                            enabled = !dream.busy,
+                        ) {
+                            Text(stringResource(R.string.settings_memory_dream_action))
+                        }
+                    }
+                }
                 HorizontalDivider()
                 AgentStepFieldEditor(
                     title = stringResource(R.string.settings_agent_steps_chat_title),
@@ -1233,55 +1262,6 @@ internal fun AgentStepsContent(
                     presets = listOf(32, 64, 128, 256, 1000),
                     enabled = !uiState.isSavingAgentSteps,
                     onValueChange = onChatStepInputChanged,
-                )
-            }
-        }
-
-        ElevatedCard(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.elevatedCardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            ),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.settings_agent_steps_planner_title),
-                    style = MaterialTheme.typography.titleMedium,
-                )
-                AgentStepFieldEditor(
-                    title = stringResource(R.string.settings_agent_steps_planner_step_label),
-                    description = stringResource(R.string.settings_agent_steps_planner_step_desc),
-                    estimateText = plannerStepParsed?.let {
-                        stringResource(
-                            R.string.settings_agent_steps_planner_step_estimate,
-                            AgentStepConfig.estimatePlannerToolCallsPerCheckpoint(it),
-                        )
-                    },
-                    valueText = uiState.draftPlannerStepInput,
-                    isValid = isPlannerStepValid,
-                    min = AgentStepConfig.MIN_AGENT_ITERATIONS,
-                    stepDelta = 8,
-                    presets = listOf(32, 64, 128, 256, 1000),
-                    enabled = !uiState.isSavingAgentSteps,
-                    onValueChange = onPlannerStepInputChanged,
-                )
-                HorizontalDivider()
-                AgentStepFieldEditor(
-                    title = stringResource(R.string.settings_agent_steps_planner_checkpoint_label),
-                    description = stringResource(R.string.settings_agent_steps_planner_checkpoint_desc),
-                    estimateText = null,
-                    valueText = uiState.draftPlannerCheckpointInput,
-                    isValid = isPlannerCheckpointValid,
-                    min = AgentStepConfig.MIN_CHECKPOINTS,
-                    stepDelta = 2,
-                    presets = listOf(8, 16, 32, 64, 200),
-                    enabled = !uiState.isSavingAgentSteps,
-                    onValueChange = onPlannerCheckpointInputChanged,
                 )
             }
         }
@@ -1341,8 +1321,6 @@ internal fun AgentStepsContent(
                 },
                 enabled = !uiState.isSavingAgentSteps &&
                     isChatValid &&
-                    isPlannerStepValid &&
-                    isPlannerCheckpointValid &&
                     isDeviceValid,
                 modifier = Modifier.weight(1f),
             ) {

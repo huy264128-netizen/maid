@@ -17,7 +17,7 @@ import ai.koog.prompt.message.ResponseMetaInfo
 import ai.koog.prompt.streaming.StreamFrame
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -72,7 +72,15 @@ class ChatSessionRepositoryTest {
             prompt: Prompt,
             model: LLModel,
             tools: List<ToolDescriptor>,
-        ): Flow<StreamFrame> = emptyFlow()
+        ): Flow<StreamFrame> = flow {
+            val responses = execute(prompt, model, tools)
+            for (resp in responses) {
+                if (resp is Message.Assistant && resp.content.isNotEmpty()) {
+                    emit(StreamFrame.Append(resp.content))
+                }
+            }
+            emit(StreamFrame.End("stop", ResponseMetaInfo.Empty))
+        }
 
         override suspend fun moderate(
             prompt: Prompt,
@@ -275,7 +283,7 @@ class ChatSessionRepositoryTest {
                 model = testModel,
                 provider = LlmProvider.OPENAI,
                 enableMemory = false,
-                autoSaveMemory = false,
+                enableSubagents = false,
             ),
             availabilityChecker = { ChatModelAvailability.Ready },
             sessionStore = store1,
@@ -320,7 +328,7 @@ class ChatSessionRepositoryTest {
                 model = testModel,
                 provider = LlmProvider.OPENAI,
                 enableMemory = false,
-                autoSaveMemory = false,
+                enableSubagents = false,
             ),
             availabilityChecker = { ChatModelAvailability.Ready },
             sessionStore = store2,
@@ -406,9 +414,7 @@ class ChatSessionRepositoryTest {
                 onPersist = { store.enqueueSave(it) },
             )
             session.appendUserItem("保留一条消息")
-            session.enterPlanning(checkpointIndex = 1, totalCheckpoints = 2, currentCheckpointTitle = "测试")
-            session.input("补充输入")
-            session.exitPlanning()
+            session.appendUserItem("补充输入")
             store.flush()
 
             val loadedBeforeClear = store.loadAllSessions().single()

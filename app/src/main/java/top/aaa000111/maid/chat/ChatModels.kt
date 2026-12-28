@@ -221,8 +221,7 @@ sealed interface ChatItem {
 /**
  * 单个 [ChatSession] 的显式状态机状态：
  * - [Idle]：空闲等待用户输入；
- * - [Chatting]：对话模型（`ChatAgent`）正在处理当前轮次；
- * - [Planning]：规划智能体（`PlannerAgent`）正在多检查点规划思考中，期间外部用户输入归属规划器并在下个检查点接收；
+ * - [Chatting]：主智能体（`ChatAgent`）正在处理当前轮次；
  * - [WaitingAnswer]：存在待用户明确回答的 [Question]，优先路由用户输入给提问回调。
  */
 sealed interface ChatSessionState {
@@ -230,24 +229,11 @@ sealed interface ChatSessionState {
 
     data object Chatting : ChatSessionState
 
-    data class Planning(
-        val checkpointIndex: Int = 1,
-        val totalCheckpoints: Int = 0,
-        val currentCheckpointTitle: String = "",
-        val queuedExternalInputCount: Int = 0,
-    ) : ChatSessionState
-
     data class WaitingAnswer(
         val questionPreview: String = "",
         val pendingCount: Int = 1,
         val resumeState: ChatSessionState = Idle,
     ) : ChatSessionState
-
-    fun isPlanningActive(): Boolean = when (this) {
-        is Planning -> true
-        is WaitingAnswer -> resumeState.isPlanningActive()
-        Idle, Chatting -> false
-    }
 }
 
 data class ChatModelGroupControlsState(
@@ -284,9 +270,6 @@ data class ChatUiState(
 
     val currentSessionState: ChatSessionState
         get() = currentSession?.sessionState ?: ChatSessionState.Idle
-
-    val isPlanning: Boolean
-        get() = currentSession?.isPlanning == true
 
     val activeToolName: String?
         get() = currentSession?.activeToolName

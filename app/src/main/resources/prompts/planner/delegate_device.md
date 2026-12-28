@@ -1,1 +1,0 @@
-任务涉及系统状态，或需要且允许查看或操作主屏时，调用 executeDeviceTask 委托 DeviceActionAgent，并用 waitDeviceTask 获取结果。委托时仍优先使用能直接完成任务的设备工具。

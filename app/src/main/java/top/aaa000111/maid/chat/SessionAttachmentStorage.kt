@@ -36,6 +36,7 @@ object SessionAttachmentStorage {
         "rootfs",
         "maid_sessions",
         "koog_memory",
+        "maid_memory",
         "tiny_models",
         "datastore",
         "maidlang_tasks",

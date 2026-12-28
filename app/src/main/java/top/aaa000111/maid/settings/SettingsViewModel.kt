@@ -26,8 +26,9 @@ import kotlinx.coroutines.withContext
 import top.aaa000111.maid.R
 import top.aaa000111.maid.chat.ChatBackgroundRuntime
 import top.aaa000111.maid.chat.ChatSessionRepository
-import top.aaa000111.maid.memory.MaidMemoryManager
+import top.aaa000111.maid.memory.DreamStatus
 import top.aaa000111.maid.provider.ChatGptAuthRepository
+import java.io.File
 import top.aaa000111.maid.provider.ChatGptAuthState
 import top.aaa000111.maid.provider.CustomProviderProfile
 import top.aaa000111.maid.provider.LlmKeyRepository
@@ -108,12 +109,6 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     private val draftChatStepInput = MutableStateFlow(
         AgentStepConfig.DEFAULT_CHAT_MAX_ITERATIONS.toString(),
-    )
-    private val draftPlannerStepInput = MutableStateFlow(
-        AgentStepConfig.DEFAULT_PLANNER_MAX_ITERATIONS_PER_CHECKPOINT.toString(),
-    )
-    private val draftPlannerCheckpointInput = MutableStateFlow(
-        AgentStepConfig.DEFAULT_PLANNER_MAX_CHECKPOINTS.toString(),
     )
     private val draftDeviceActionStepInput = MutableStateFlow(
         AgentStepConfig.DEFAULT_DEVICE_ACTION_MAX_ITERATIONS.toString(),
@@ -323,19 +318,19 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private val dreamStatusFlow = AppRuntime.memoryRuntime?.status ?: flowOf(DreamStatus())
+
     private val draftAgentStepInputsFlow = combine(
         draftChatStepInput,
-        draftPlannerStepInput,
-        draftPlannerCheckpointInput,
         draftDeviceActionStepInput,
         isSavingAgentSteps,
-    ) { chatInput, plannerStepInput, plannerCheckpointInput, deviceInput, saving ->
+        dreamStatusFlow,
+    ) { chatInput, deviceInput, saving, dreamStatus ->
         AgentStepDraftSnapshot(
             chatInput = chatInput,
-            plannerStepInput = plannerStepInput,
-            plannerCheckpointInput = plannerCheckpointInput,
             deviceInput = deviceInput,
             isSaving = saving,
+            dreamStatus = dreamStatus,
         )
     }
 
@@ -386,17 +381,14 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         if (!initialAgentStepsPopulated) {
             initialAgentStepsPopulated = true
             draftChatStepInput.value = savedStepConfig.chatMaxIterations.toString()
-            draftPlannerStepInput.value = savedStepConfig.plannerMaxIterationsPerCheckpoint.toString()
-            draftPlannerCheckpointInput.value = savedStepConfig.plannerMaxCheckpoints.toString()
             draftDeviceActionStepInput.value = savedStepConfig.deviceActionMaxIterations.toString()
             SecurityAndAgentStepState(
                 safetyConfig = safety,
                 savedAgentStepConfig = savedStepConfig,
                 draftChatStepInput = savedStepConfig.chatMaxIterations.toString(),
-                draftPlannerStepInput = savedStepConfig.plannerMaxIterationsPerCheckpoint.toString(),
-                draftPlannerCheckpointInput = savedStepConfig.plannerMaxCheckpoints.toString(),
                 draftDeviceActionStepInput = savedStepConfig.deviceActionMaxIterations.toString(),
                 isSavingAgentSteps = draft.isSaving,
+                dreamStatus = draft.dreamStatus,
                 rootfsArchiveStatus = rootfsStatus,
                 tinyModel = tinyModel,
             )
@@ -405,10 +397,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 safetyConfig = safety,
                 savedAgentStepConfig = savedStepConfig,
                 draftChatStepInput = draft.chatInput,
-                draftPlannerStepInput = draft.plannerStepInput,
-                draftPlannerCheckpointInput = draft.plannerCheckpointInput,
                 draftDeviceActionStepInput = draft.deviceInput,
                 isSavingAgentSteps = draft.isSaving,
+                dreamStatus = draft.dreamStatus,
                 rootfsArchiveStatus = rootfsStatus,
                 tinyModel = tinyModel,
             )
@@ -465,10 +456,9 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             safetyConfig = secAndStep.safetyConfig,
             savedAgentStepConfig = secAndStep.savedAgentStepConfig,
             draftChatStepInput = secAndStep.draftChatStepInput,
-            draftPlannerStepInput = secAndStep.draftPlannerStepInput,
-            draftPlannerCheckpointInput = secAndStep.draftPlannerCheckpointInput,
             draftDeviceActionStepInput = secAndStep.draftDeviceActionStepInput,
             isSavingAgentSteps = secAndStep.isSavingAgentSteps,
+            dreamStatus = secAndStep.dreamStatus,
             rootfsArchiveStatus = secAndStep.rootfsArchiveStatus,
             tinyModelOptions = secAndStep.tinyModel.options,
             tinyModelSelection = secAndStep.tinyModel.selection,
@@ -1138,14 +1128,6 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         draftChatStepInput.value = sanitizeNumericInput(value)
     }
 
-    fun onPlannerStepInputChanged(value: String) {
-        draftPlannerStepInput.value = sanitizeNumericInput(value)
-    }
-
-    fun onPlannerCheckpointInputChanged(value: String) {
-        draftPlannerCheckpointInput.value = sanitizeNumericInput(value)
-    }
-
     fun onDeviceActionStepInputChanged(value: String) {
         draftDeviceActionStepInput.value = sanitizeNumericInput(value)
     }
@@ -1153,8 +1135,6 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     fun resetDraftAgentStepsToSaved() {
         val saved = uiState.value.savedAgentStepConfig
         draftChatStepInput.value = saved.chatMaxIterations.toString()
-        draftPlannerStepInput.value = saved.plannerMaxIterationsPerCheckpoint.toString()
-        draftPlannerCheckpointInput.value = saved.plannerMaxCheckpoints.toString()
         draftDeviceActionStepInput.value = saved.deviceActionMaxIterations.toString()
     }
 
@@ -1169,6 +1149,15 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     fun setCrossChatMemoryEnabled(enabled: Boolean) {
         viewModelScope.launch {
             AgentStepConfigRepository.setCrossChatMemoryEnabled(enabled)
+            AppRuntime.syncMemoryPolicy(enabled)
+        }
+    }
+
+    fun triggerMemoryDreamNow() {
+        val runtime = AppRuntime.memoryRuntime ?: return
+        runtime.triggerDreamNow()
+        viewModelScope.launch {
+            _snackbarMessages.emit(R.string.settings_memory_dream_triggered)
         }
     }
 
@@ -1185,16 +1174,6 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             min = AgentStepConfig.MIN_AGENT_ITERATIONS,
             label = appContext.getString(R.string.settings_agent_steps_chat_title),
         ) ?: return
-        val plannerStepVal = parseValidatedStep(
-            raw = draftPlannerStepInput.value,
-            min = AgentStepConfig.MIN_AGENT_ITERATIONS,
-            label = appContext.getString(R.string.settings_agent_steps_planner_step_label),
-        ) ?: return
-        val plannerCheckpointVal = parseValidatedStep(
-            raw = draftPlannerCheckpointInput.value,
-            min = AgentStepConfig.MIN_CHECKPOINTS,
-            label = appContext.getString(R.string.settings_agent_steps_planner_checkpoint_label),
-        ) ?: return
         val deviceVal = parseValidatedStep(
             raw = draftDeviceActionStepInput.value,
             min = AgentStepConfig.MIN_AGENT_ITERATIONS,
@@ -1208,16 +1187,12 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 val saved = AgentStepConfigRepository.saveStepConfig(
                     AgentStepConfig(
                         chatMaxIterations = chatVal,
-                        plannerMaxIterationsPerCheckpoint = plannerStepVal,
-                        plannerMaxCheckpoints = plannerCheckpointVal,
                         deviceActionMaxIterations = deviceVal,
                         enableCrossChatMemory = currentSaved.enableCrossChatMemory,
                         modelOutputDisplayMode = currentSaved.modelOutputDisplayMode,
                     ),
                 )
                 draftChatStepInput.value = saved.chatMaxIterations.toString()
-                draftPlannerStepInput.value = saved.plannerMaxIterationsPerCheckpoint.toString()
-                draftPlannerCheckpointInput.value = saved.plannerMaxCheckpoints.toString()
                 draftDeviceActionStepInput.value = saved.deviceActionMaxIterations.toString()
                 _snackbarMessages.emit(R.string.settings_agent_steps_saved)
             } finally {
@@ -1240,8 +1215,6 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     ),
                 )
                 draftChatStepInput.value = defaults.chatMaxIterations.toString()
-                draftPlannerStepInput.value = defaults.plannerMaxIterationsPerCheckpoint.toString()
-                draftPlannerCheckpointInput.value = defaults.plannerMaxCheckpoints.toString()
                 draftDeviceActionStepInput.value = defaults.deviceActionMaxIterations.toString()
                 _snackbarMessages.emit(R.string.settings_agent_steps_reset_done)
             } finally {
@@ -1263,8 +1236,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     ChatSessionRepository.flush()
                 }
                 ChatBackgroundRuntime.current.clearAllSessions(defaultTitlePrefix = defaultTitle)
-                if (MaidMemoryManager.isInitialized) {
-                    MaidMemoryManager.clearAllMemory()
+                withContext(Dispatchers.IO) {
+                    AppRuntime.memoryRuntime?.clearAllMemory()
+                    runCatching { File(appContext.filesDir, "rag").deleteRecursively() }
+                    runCatching { File(appContext.filesDir, "koog_memory").deleteRecursively() }
                 }
                 _snackbarMessages.emit(R.string.settings_clear_data_chat_done)
             } catch (_: Exception) {
@@ -1438,8 +1413,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                         ChatSessionRepository.flush()
                     }
                     ChatBackgroundRuntime.current.clearAllSessions(defaultTitlePrefix = defaultTitle)
-                    if (MaidMemoryManager.isInitialized) {
-                        MaidMemoryManager.clearAllMemory()
+                    withContext(Dispatchers.IO) {
+                        AppRuntime.memoryRuntime?.clearAllMemory()
+                        runCatching { File(appContext.filesDir, "rag").deleteRecursively() }
+                        runCatching { File(appContext.filesDir, "koog_memory").deleteRecursively() }
                     }
                 }
                 if (clearApiKeys) {

@@ -81,16 +81,16 @@ class AgentManagerBaseTest {
 
     @Test fun concreteManagersRegisterDistinctWaitToolsWithoutMountingThemselvesInTheirAgents() {
         val managers = listOf(
-            PlannerAgentManager(), ResearchAgentManager(), DeviceActionAgentManager(),
+            ResearchAgentManager(), DeviceActionAgentManager(),
             ProotLinuxAgentManager(), ChatAgentManager(),
         )
         val registry = ToolRegistry { managers.forEach { tools(it) } }
         val names = registry.tools.map { it.name }
         assertEquals(names.size, names.toSet().size)
         assertTrue(names.containsAll(listOf(
-            "planAndExecuteTask", "executeResearchTask", "executeDeviceTask",
+            "executeResearchTask", "executeDeviceTask",
             "executeProotLinuxTask", "executeProotLinuxTaskWithLlmApi", "executeChatTask",
-            "waitPlannerTask", "waitResearchTask", "waitDeviceTask", "waitLinuxTask", "waitChatTask",
+            "waitResearchTask", "waitDeviceTask", "waitLinuxTask", "waitChatTask",
         )))
     }
 

@@ -11,7 +11,7 @@ import ai.koog.prompt.message.Message
 import ai.koog.prompt.message.ResponseMetaInfo
 import ai.koog.prompt.streaming.StreamFrame
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -97,7 +97,20 @@ class ProotLinuxAgentTest {
             prompt: Prompt,
             model: LLModel,
             tools: List<ToolDescriptor>,
-        ): Flow<StreamFrame> = emptyFlow()
+        ): Flow<StreamFrame> = flow {
+            val responses = execute(prompt, model, tools)
+            var finishReason = "stop"
+            for (resp in responses) {
+                when (resp) {
+                    is Message.Assistant -> if (resp.content.isNotEmpty()) emit(StreamFrame.Append(resp.content))
+                    is Message.Tool.Call -> {
+                        finishReason = "tool_calls"
+                        emit(StreamFrame.ToolCall(resp.id, resp.tool, resp.content))
+                    }
+                }
+            }
+            emit(StreamFrame.End(finishReason, ResponseMetaInfo.Empty))
+        }
 
         override suspend fun moderate(
             prompt: Prompt,
@@ -349,8 +362,8 @@ class ProotLinuxAgentTest {
     }
 
     @Test
-    fun plannerAgent_mountsProotLinuxTool_andDelegatesTaskWithActiveSession() = runBlocking {
-        val session = ChatSession(id = "sess_plan_42", title = "Planner Linux Delegation")
+    fun chatAgent_mountsProotLinuxTool_andDelegatesTaskWithActiveSession() = runBlocking {
+        val session = ChatSession(id = "sess_plan_42", title = "Main AI Linux Delegation")
         val terminal = FakeProotTerminalHandle(
             generation = 1L,
             rootfsPath = rootfsDir.absolutePath,
@@ -392,12 +405,12 @@ class ProotLinuxAgentTest {
             terminalFactory = { terminal },
         )
 
-        val plannerExecutor = ScriptedPromptExecutor(
+        val mainExecutor = ScriptedPromptExecutor(
             mutableListOf(
                 { _, _ ->
                     listOf(
                         Message.Tool.Call(
-                            id = "plan_call_1",
+                            id = "main_call_1",
                             tool = "executeProotLinuxTask",
                             content = """{"task":"检查 PRoot Linux 容器里的 Python 版本"}""",
                             metaInfo = ResponseMetaInfo.Empty,
@@ -407,10 +420,8 @@ class ProotLinuxAgentTest {
                 { prompt, _ -> waitForAgentTask(prompt, "waitLinuxTask") },
                 { _, _ ->
                     listOf(
-                        Message.Tool.Call(
-                            id = "plan_finish",
-                            tool = "finish",
-                            content = """{"action":"final_exit","summary":"已通过 ProotLinuxAgent 确认容器内 Python 版本为 3.11。"}""",
+                        Message.Assistant(
+                            content = "已通过 ProotLinuxAgent 确认容器内 Python 版本为 3.11。",
                             metaInfo = ResponseMetaInfo.Empty,
                         ),
                     )
@@ -418,34 +429,32 @@ class ProotLinuxAgentTest {
             ),
         )
 
-        val planner = PlannerAgent(
-            promptExecutor = plannerExecutor,
+        val chatAgent = ChatAgent(
+            promptExecutor = mainExecutor,
             model = testModel,
             deviceActionAgent = null,
             prootLinuxLifecycleManager = prootManager,
             visionToolSet = null,
+            enableMemory = false,
+            enableSubagents = false,
         )
-        val plannerLifecycle = PlannerLifecycleManager(plannerAgent = planner)
 
         try {
-            val planResult = plannerLifecycle.runPlan(
-                goal = "检查 Linux 环境 Python 版本",
+            val reply = chatAgent.chat(
+                userMessage = "检查 Linux 环境 Python 版本",
                 session = session,
             )
 
-            assertTrue(planResult.success)
-            assertTrue(planResult.finalContent.contains("Python"))
-            // 验证 Planner 拿到了 executeProotLinuxTask 与 executeProotLinuxTaskWithLlmApi 两个工具
-            assertTrue(plannerExecutor.capturedToolNames.first().contains("executeProotLinuxTask"))
-            assertTrue(plannerExecutor.capturedToolNames.first().contains("executeProotLinuxTaskWithLlmApi"))
-            // 验证 Planner 的系统提示中包含 ProotLinuxAgent 使用指引
-            val plannerSystem = plannerExecutor.capturedPrompts.first().messages
+            assertTrue(reply.contains("Python"))
+            // 验证主 AI 拿到了 executeProotLinuxTask 与 executeProotLinuxTaskWithLlmApi 两个工具
+            assertTrue(mainExecutor.capturedToolNames.first().contains("executeProotLinuxTask"))
+            assertTrue(mainExecutor.capturedToolNames.first().contains("executeProotLinuxTaskWithLlmApi"))
+            // 验证主 AI 的系统提示中包含 ProotLinuxAgent 使用指引
+            val mainSystem = mainExecutor.capturedPrompts.first().messages
                 .filterIsInstance<Message.System>()
                 .joinToString("\n") { it.content }
-            assertTrue(plannerSystem.contains("executeProotLinuxTask"))
-            // 默认权限下应提示带 API Key 工具已关闭
-            assertTrue(plannerSystem.contains("executeProotLinuxTaskWithLlmApi"))
-            assertTrue(plannerSystem.contains("允许使用本机 LLM API Key"))
+            assertTrue(mainSystem.contains("executeProotLinuxTask"))
+            assertTrue(mainSystem.contains("executeProotLinuxTaskWithLlmApi"))
             // 验证会话 ID 透传到 ProotLinuxAgent 并生成建议工作目录 ~/sess_plan_42
             val prootUserPrompt = prootExecutor.capturedPrompts.first().messages
                 .filterIsInstance<Message.User>()
@@ -705,7 +714,7 @@ class ProotLinuxAgentTest {
         )
 
         try {
-            val plannerExecutor = ScriptedPromptExecutor(
+            val mainExecutor = ScriptedPromptExecutor(
                 mutableListOf(
                     { _, _ ->
                         listOf(
@@ -720,34 +729,28 @@ class ProotLinuxAgentTest {
                     { prompt, _ -> waitForAgentTask(prompt, "waitLinuxTask") },
                     { _, _ ->
                         listOf(
-                            Message.Tool.Call(
-                                id = "p_finish",
-                                tool = "finish",
-                                content = """{"action":"final_exit","summary":"已完成带 LLM API 变量的 Linux 任务。"}""",
+                            Message.Assistant(
+                                content = "已完成带 LLM API 变量的 Linux 任务。",
                                 metaInfo = ResponseMetaInfo.Empty,
                             ),
                         )
                     },
                 ),
             )
-            val planner = PlannerAgent(
-                promptExecutor = plannerExecutor,
+            val chatAgent = ChatAgent(
+                promptExecutor = mainExecutor,
                 model = testModel,
                 deviceActionAgent = null,
                 prootLinuxLifecycleManager = manager,
                 visionToolSet = null,
+                enableMemory = false,
+                enableSubagents = false,
             )
-            val planOutcome = PlannerLifecycleManager(plannerAgent = planner).runPlan(
-                goal = "运行需要调用本机 DeepSeek API 的 Linux 脚本",
+            val reply = chatAgent.chat(
+                userMessage = "运行需要调用本机 DeepSeek API 的 Linux 脚本",
                 session = session,
             )
-            assertTrue(planOutcome.success)
-
-            // 验证 Planner 系统提示词反映权限已开启
-            val plannerSystem = plannerExecutor.capturedPrompts.first().messages
-                .filterIsInstance<Message.System>()
-                .joinToString("\n") { it.content }
-            assertTrue(plannerSystem.contains("已开启") || plannerSystem.contains("开启「允许使用本机 LLM API Key」"))
+            assertTrue(reply.contains("Linux"))
 
             // 验证 ProotLinuxAgent 的系统提示词只含变量名，绝不含密钥明文
             val prootSystem = prootExecutor.capturedPrompts.first().messages

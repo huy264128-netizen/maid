@@ -41,15 +41,14 @@ internal fun legacyLoopStatus(
     )
 }
 
-/** A queued planner supplement belongs to the same turn. Older cards stay historical. */
-internal fun List<ChatItem>.activeTurnIndices(sessionState: ChatSessionState, canStop: Boolean): IntRange {
+/** Only cards after the latest user message belong to the active turn. Older cards stay historical. */
+internal fun List<ChatItem>.activeTurnIndices(
+    @Suppress("UNUSED_PARAMETER") sessionState: ChatSessionState,
+    canStop: Boolean,
+): IntRange {
     if (!canStop) return IntRange.EMPTY
-    val base = (sessionState as? ChatSessionState.WaitingAnswer)?.resumeState ?: sessionState
-    var queued = (base as? ChatSessionState.Planning)?.queuedExternalInputCount ?: 0
     for (index in indices.reversed()) {
-        if (this[index] !is ChatItem.UserMessage) continue
-        if (queued <= 0) return (index + 1)..lastIndex
-        queued--
+        if (this[index] is ChatItem.UserMessage) return (index + 1)..lastIndex
     }
     return IntRange.EMPTY
 }

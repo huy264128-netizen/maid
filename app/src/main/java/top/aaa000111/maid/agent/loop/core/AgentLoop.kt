@@ -172,10 +172,11 @@ class AgentLoop(
         check(resumeStateRef.get() == null) { "Dismiss or resume the pending restored run first" }
         val point = retryPointRef.getAndSet(null) ?: throw IllegalStateException("No retryable failure")
         val runId = nextRunId.incrementAndGet()
+        val retaggedExchanges = point.exchanges.map { it.copy(round = it.round.copy(runId = runId)) }
         return executeRun(
             input = point.input,
             runId = runId,
-            initialExchanges = point.exchanges,
+            initialExchanges = retaggedExchanges,
             initialToolRounds = point.toolRounds,
             effectiveMaxToolRounds = point.maxToolRounds,
         )
@@ -194,10 +195,11 @@ class AgentLoop(
         val runId = nextRunId.incrementAndGet()
         val maxRounds = pending.maxToolRounds.coerceAtMost(config.maxToolRounds)
             .coerceAtLeast(pending.toolRounds)
+        val retaggedExchanges = pending.exchanges.map { it.copy(round = it.round.copy(runId = runId)) }
         return executeRun(
             input = input,
             runId = runId,
-            initialExchanges = pending.exchanges,
+            initialExchanges = retaggedExchanges,
             initialToolRounds = pending.toolRounds,
             effectiveMaxToolRounds = maxRounds,
         )

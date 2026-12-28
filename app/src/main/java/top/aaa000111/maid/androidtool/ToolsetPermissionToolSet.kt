@@ -505,7 +505,7 @@ object ToolsetPermissionCatalog {
         appendLine("你只需要知道并传入自己需要的 `toolsetName` 即可，系统会自动向用户发送权限请求卡片、列出该工具集所需的候选权限（满足其中之一即可），并在用户点击“确定”后重新检查权限并返回结果。")
         appendLine("【特别重要原则：严禁重复申请已拥有的能力】")
         appendLine("- 在调用 `requestToolsetPermission` 之前，请务必核对下方当前已解锁/已满足的工具集列表；")
-        appendLine("- 凡是已经被标记为【已就绪/无需申请】的工具集，系统与设备执行器已经具备对应执行能力，你绝对不要再次调用 `requestToolsetPermission` 向用户申请！（直接通过 `planAndExecuteTask` 或 `executeDeviceTask` 执行即可）")
+        appendLine("- 凡是已经被标记为【已就绪/无需申请】的工具集，系统与设备执行器已经具备对应执行能力，你绝对不要再次调用 `requestToolsetPermission` 向用户申请！（直接通过 `executeDeviceTask` 执行即可）")
         appendLine("- 只有当任务确实需要使用【未就绪】列表中的工具集时，才针对性地调用 `requestToolsetPermission`。")
 
         val unlockedSpecs = allSpecs.filter { it.isSatisfiedBy(availablePrivileges) }

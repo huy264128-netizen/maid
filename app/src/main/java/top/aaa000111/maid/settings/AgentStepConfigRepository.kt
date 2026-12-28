@@ -47,22 +47,16 @@ enum class ModelOutputDisplayMode(val storageKey: String) {
 }
 
 /**
- * 各智能体的最大执行步数（Koog Strategy 节点步数 / 规划检查点数）、跨聊天记忆开关与模型输出显示配置。
+ * 各智能体的最大执行步数、跨聊天长期记忆开关与模型输出显示配置。
  */
 data class AgentStepConfig(
     val chatMaxIterations: Int = DEFAULT_CHAT_MAX_ITERATIONS,
-    val plannerMaxIterationsPerCheckpoint: Int = DEFAULT_PLANNER_MAX_ITERATIONS_PER_CHECKPOINT,
-    val plannerMaxCheckpoints: Int = DEFAULT_PLANNER_MAX_CHECKPOINTS,
     val deviceActionMaxIterations: Int = DEFAULT_DEVICE_ACTION_MAX_ITERATIONS,
     val enableCrossChatMemory: Boolean = DEFAULT_ENABLE_CROSS_CHAT_MEMORY,
     val modelOutputDisplayMode: ModelOutputDisplayMode = DEFAULT_MODEL_OUTPUT_DISPLAY_MODE,
 ) {
     fun normalized(): AgentStepConfig = AgentStepConfig(
         chatMaxIterations = chatMaxIterations.coerceAtLeast(MIN_AGENT_ITERATIONS),
-        plannerMaxIterationsPerCheckpoint = plannerMaxIterationsPerCheckpoint.coerceAtLeast(
-            MIN_AGENT_ITERATIONS,
-        ),
-        plannerMaxCheckpoints = plannerMaxCheckpoints.coerceAtLeast(MIN_CHECKPOINTS),
         deviceActionMaxIterations = deviceActionMaxIterations.coerceAtLeast(
             MIN_AGENT_ITERATIONS,
         ),
@@ -72,11 +66,8 @@ data class AgentStepConfig(
 
     companion object {
         const val MIN_AGENT_ITERATIONS = 1
-        const val MIN_CHECKPOINTS = 1
 
         const val DEFAULT_CHAT_MAX_ITERATIONS = 64
-        const val DEFAULT_PLANNER_MAX_ITERATIONS_PER_CHECKPOINT = 64
-        const val DEFAULT_PLANNER_MAX_CHECKPOINTS = 16
         const val DEFAULT_DEVICE_ACTION_MAX_ITERATIONS = 96
         const val DEFAULT_ENABLE_CROSS_CHAT_MEMORY = true
         val DEFAULT_MODEL_OUTPUT_DISPLAY_MODE = ModelOutputDisplayMode.SHOW_ALL
@@ -84,10 +75,7 @@ data class AgentStepConfig(
         val DEFAULT = AgentStepConfig()
 
         fun estimateChatToolCalls(iterations: Int): Int =
-            ((iterations - 5).coerceAtLeast(0)) / 2
-
-        fun estimatePlannerToolCallsPerCheckpoint(iterations: Int): Int =
-            ((iterations - 4).coerceAtLeast(0)) / 2
+            iterations.coerceAtLeast(1)
 
         fun estimateDeviceActionToolCalls(iterations: Int): Int =
             ((iterations - 3).coerceAtLeast(0)) / 3
@@ -103,8 +91,6 @@ data class AgentStepConfig(
 object AgentStepConfigRepository {
 
     private val KEY_CHAT_MAX_ITERATIONS = intPreferencesKey("chat_max_iterations")
-    private val KEY_PLANNER_MAX_ITERATIONS_PER_CHECKPOINT = intPreferencesKey("planner_max_iterations_per_checkpoint")
-    private val KEY_PLANNER_MAX_CHECKPOINTS = intPreferencesKey("planner_max_checkpoints")
     private val KEY_DEVICE_ACTION_MAX_ITERATIONS = intPreferencesKey("device_action_max_iterations")
     private val KEY_ENABLE_CROSS_CHAT_MEMORY = booleanPreferencesKey("enable_cross_chat_memory")
     private val KEY_MODEL_OUTPUT_DISPLAY_MODE = stringPreferencesKey("model_output_display_mode")
@@ -169,8 +155,6 @@ object AgentStepConfigRepository {
         withContext(Dispatchers.IO) {
             requireContext().agentStepDataStore.edit { prefs ->
                 prefs[KEY_CHAT_MAX_ITERATIONS] = normalized.chatMaxIterations
-                prefs[KEY_PLANNER_MAX_ITERATIONS_PER_CHECKPOINT] = normalized.plannerMaxIterationsPerCheckpoint
-                prefs[KEY_PLANNER_MAX_CHECKPOINTS] = normalized.plannerMaxCheckpoints
                 prefs[KEY_DEVICE_ACTION_MAX_ITERATIONS] = normalized.deviceActionMaxIterations
                 prefs[KEY_ENABLE_CROSS_CHAT_MEMORY] = normalized.enableCrossChatMemory
                 prefs[KEY_MODEL_OUTPUT_DISPLAY_MODE] = normalized.modelOutputDisplayMode.storageKey
@@ -187,9 +171,6 @@ object AgentStepConfigRepository {
         val defaults = AgentStepConfig.DEFAULT
         return AgentStepConfig(
             chatMaxIterations = prefs[KEY_CHAT_MAX_ITERATIONS] ?: defaults.chatMaxIterations,
-            plannerMaxIterationsPerCheckpoint = prefs[KEY_PLANNER_MAX_ITERATIONS_PER_CHECKPOINT]
-                ?: defaults.plannerMaxIterationsPerCheckpoint,
-            plannerMaxCheckpoints = prefs[KEY_PLANNER_MAX_CHECKPOINTS] ?: defaults.plannerMaxCheckpoints,
             deviceActionMaxIterations = prefs[KEY_DEVICE_ACTION_MAX_ITERATIONS] ?: defaults.deviceActionMaxIterations,
             enableCrossChatMemory = prefs[KEY_ENABLE_CROSS_CHAT_MEMORY] ?: defaults.enableCrossChatMemory,
             modelOutputDisplayMode = ModelOutputDisplayMode.fromStorageKey(

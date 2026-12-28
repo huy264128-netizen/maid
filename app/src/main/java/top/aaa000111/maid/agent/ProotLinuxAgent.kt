@@ -59,7 +59,7 @@ data class ProotLinuxExecutionResult(
  *    但**不强制约束**；不同会话之间没有强制隔离，允许模型根据需要改造 PRoot 容器本身（安装依赖、
  *    修改系统配置、部署脚本与工具等）；
  * 4. 模型绑定使用 [ModelRole.MAIN]，
- *    并通过 [ProotLinuxAgentManager] 作为高层次工具暴露给 [PlannerAgent]。
+ *    并通过 [ProotLinuxAgentManager] 作为高层次工具暴露给 [ChatAgent]。
  */
 class ProotLinuxAgent(
     private val modelRoles: List<ModelRole> = DEFAULT_MODEL_ROLES,

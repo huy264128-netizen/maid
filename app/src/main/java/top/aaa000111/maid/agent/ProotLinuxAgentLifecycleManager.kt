@@ -577,7 +577,7 @@ class ProotLinuxFileIoToolSet internal constructor(
  * 2. **串行协调与状态可观测**：通过 [Mutex] 防止并发任务交叉污染同一专用终端的 Shell 状态，并暴露 [state]；
  * 3. **工作目录建议而非强制**：基于当前会话 ID 计算建议工作目录 `~/<session id>/`（`/root/<session id>`），
  *    但不强制隔离会话，允许模型对 PRoot 容器本身进行安装/配置/改造；
- * 4. **向 [PlannerAgent] 暴露工具桥接**：通过 [asToolSet] / [asToolRegistry] 提供 [ProotLinuxAgentManager]。
+ * 4. **向 [ChatAgent] 暴露工具桥接**：通过 [asToolSet] / [asToolRegistry] 提供 [ProotLinuxAgentManager]。
  */
 class ProotLinuxAgentLifecycleManager(
     private val agent: ProotLinuxAgent = ProotLinuxAgent(),
@@ -857,7 +857,7 @@ class ProotLinuxAgentLifecycleManager(
     }
 
     /**
-     * 构造供 [PlannerAgent] 或其他上层 Agent 挂载的工具集桥接层。
+     * 构造供 [ChatAgent] 或其他上层 Agent 挂载的工具集桥接层。
      */
     fun asToolSet(session: ChatSession? = null): ProotLinuxAgentManager = ProotLinuxAgentManager(
         lifecycle = this,

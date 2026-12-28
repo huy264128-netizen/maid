@@ -6,8 +6,6 @@ import ai.koog.agents.core.tools.annotations.LLMDescription
 import ai.koog.agents.core.tools.annotations.Tool
 import ai.koog.agents.core.tools.reflect.ToolSet
 import ai.koog.agents.core.tools.reflect.tools
-import ai.koog.agents.memory.model.MemoryScope
-import ai.koog.agents.memory.model.SingleFact
 import ai.koog.prompt.dsl.ModerationResult
 import ai.koog.prompt.dsl.Prompt
 import ai.koog.prompt.executor.model.PromptExecutor
@@ -21,7 +19,7 @@ import ai.koog.prompt.message.RequestMetaInfo
 import ai.koog.prompt.message.ResponseMetaInfo
 import ai.koog.prompt.streaming.StreamFrame
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -31,17 +29,20 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import top.aaa000111.maid.chat.ChatSession
+import top.aaa000111.maid.chat.UserInput
 import top.aaa000111.maid.learning.TaskEvidenceRepository
 import top.aaa000111.maid.learning.TaskRecorder
 import top.aaa000111.maid.learning.ToolExecutionStatus
-import top.aaa000111.maid.skill.SkillRepository
-import top.aaa000111.maid.chat.ChatSession
-import top.aaa000111.maid.chat.UserInput
-import top.aaa000111.maid.memory.MaidMemoryConcepts
-import top.aaa000111.maid.memory.MaidMemoryManager
-import top.aaa000111.maid.memory.MaidMemorySubjects
+import top.aaa000111.maid.memory.LyraMemoryRuntime
+import top.aaa000111.maid.memory.MemoryAccess
+import top.aaa000111.maid.memory.MemoryEvidence
+import top.aaa000111.maid.memory.MemoryKind
+import top.aaa000111.maid.memory.MemoryNote
+import top.aaa000111.maid.memory.MemoryScope
 import top.aaa000111.maid.provider.LlmProvider
 import top.aaa000111.maid.provider.RoleModelSelection
+import top.aaa000111.maid.skill.SkillRepository
 
 class ChatAgentTest {
 
@@ -78,7 +79,20 @@ class ChatAgentTest {
             prompt: Prompt,
             model: LLModel,
             tools: List<ToolDescriptor>,
-        ): Flow<StreamFrame> = emptyFlow()
+        ): Flow<StreamFrame> = flow {
+            val responses = execute(prompt, model, tools)
+            var finishReason = "stop"
+            for (resp in responses) {
+                when (resp) {
+                    is Message.Assistant -> if (resp.content.isNotEmpty()) emit(StreamFrame.Append(resp.content))
+                    is Message.Tool.Call -> {
+                        finishReason = "tool_calls"
+                        emit(StreamFrame.ToolCall(resp.id, resp.tool, resp.content))
+                    }
+                }
+            }
+            emit(StreamFrame.End(finishReason, ResponseMetaInfo.Empty))
+        }
 
         override suspend fun moderate(
             prompt: Prompt,
@@ -97,14 +111,20 @@ class ChatAgentTest {
         }
     }
 
+    private lateinit var memoryRuntime: LyraMemoryRuntime
+
     @Before
     fun setUp() {
-        MaidMemoryManager.init(rootPath = tempFolder.root.toPath())
+        memoryRuntime = LyraMemoryRuntime.create(
+            rootDir = tempFolder.newFolder("maid_memory"),
+        ).apply {
+            setPolicy(recording = true, useMemory = true, dreaming = false)
+        }
     }
 
     @After
     fun tearDown() {
-        MaidMemoryManager.resetForTest()
+        memoryRuntime.close()
     }
 
     @Test
@@ -174,29 +194,36 @@ class ChatAgentTest {
     }
 
     @Test
-    fun chat_loadsPreSavedMemoryFactsIntoPromptViaKoogAgentMemory() = runBlocking {
-        val fakeExecutor = RecordingPromptExecutor { prompt, _ ->
-            val lastUser = prompt.messages.lastOrNull { it is Message.User }?.content.orEmpty()
-            val replyText = if (isMemoryExtractionPrompt(lastUser)) {
-                "[]"
-            } else {
-                "你好！我会用简洁中文回答。"
-            }
-            listOf(Message.Assistant(content = replyText, metaInfo = ResponseMetaInfo.Empty))
+    fun chat_loadsPreSavedMemoryIntoPromptViaLyraMemoryRuntime() = runBlocking {
+        val fakeExecutor = RecordingPromptExecutor { _, _ ->
+            listOf(Message.Assistant(content = "你好！我会用简洁中文回答。", metaInfo = ResponseMetaInfo.Empty))
         }
+
+        val session = ChatSession(id = "session-pre-saved")
+        memoryRuntime.store.appendNote(
+            MemoryNote(
+                kind = MemoryKind.PREFERENCE,
+                scope = MemoryScope.GLOBAL,
+                title = "Concise Chinese replies",
+                content = "Prefers concise Chinese replies",
+                evidence = MemoryEvidence(
+                    sessionId = session.id,
+                    agentId = ChatAgent.AGENT_NAME,
+                    messageId = "seed-1",
+                ),
+            ),
+        )
 
         val agent = ChatAgent(
             promptExecutor = fakeExecutor,
             model = testModel,
             provider = LlmProvider.OPENAI,
-        )
-        agent.rememberFact(
-            concept = MaidMemoryConcepts.userPreference,
-            value = "Prefers concise Chinese replies",
-            subject = MaidMemorySubjects.User,
+            memoryRuntimeProvider = { memoryRuntime },
+            crossChatMemoryEnabledProvider = { true },
+            enableSubagents = false,
         )
 
-        val reply = agent.chatWithDetails("你好，请做个自我介绍")
+        val reply = agent.chatWithDetails("你好，请做个自我介绍", session = session)
 
         assertEquals("你好！我会用简洁中文回答。", reply.content)
         assertEquals(LlmProvider.OPENAI, reply.provider)
@@ -206,121 +233,84 @@ class ChatAgentTest {
         val chatPrompt = fakeExecutor.capturedPrompts.first()
         val combinedPromptText = chatPrompt.messages.joinToString("\n") { it.content }
         assertTrue(combinedPromptText.contains(ChatAgent.DEFAULT_SYSTEM_PROMPT))
-        assertTrue(combinedPromptText.contains("Prefers concise Chinese replies"))
+        assertTrue(combinedPromptText.contains("<memory_context>"))
+        assertTrue(combinedPromptText.contains("Concise Chinese replies"))
         assertTrue(combinedPromptText.contains("你好，请做个自我介绍"))
     }
 
     @Test
-    fun chat_autoExtractsAndPersistsMemoryAcrossNewChatAgentSessions() = runBlocking {
-        val firstSessionExecutor = RecordingPromptExecutor { prompt, _ ->
-            val lastUser = prompt.messages.lastOrNull { it is Message.User }?.content.orEmpty()
-            val content = if (isMemoryExtractionPrompt(lastUser)) {
-                """
-                ```json
-                [
-                  {
-                    "subject": "user",
-                    "keyword": "user-preference",
-                    "description": "User preferences",
-                    "value": "Likes dark mode"
-                  }
-                ]
-                ```
-                """.trimIndent()
+    fun chat_remembersAndRecallsMemoryAcrossNewChatAgentSessionsViaMemoryTools() = runBlocking {
+        var firstStep = 0
+        val firstSessionExecutor = RecordingPromptExecutor { _, tools ->
+            assertTrue(tools.any { it.name == "memory_remember" })
+            assertTrue(tools.any { it.name == "memory_search" })
+            assertTrue(tools.any { it.name == "memory_read" })
+            assertTrue(tools.any { it.name == "memory_forget" })
+            firstStep += 1
+            if (firstStep == 1) {
+                listOf(
+                    Message.Tool.Call(
+                        id = "mem_call_1",
+                        tool = "memory_remember",
+                        content = """{"title":"Dark mode preference","content":"Likes dark mode","kind":"preference","scope":"global"}""",
+                        metaInfo = ResponseMetaInfo.Empty,
+                    ),
+                )
             } else {
-                "好的，已记住你喜欢深色模式。"
+                listOf(Message.Assistant(content = "好的，已记住你喜欢深色模式。", metaInfo = ResponseMetaInfo.Empty))
             }
-            listOf(Message.Assistant(content = content, metaInfo = ResponseMetaInfo.Empty))
         }
 
         val firstAgent = ChatAgent(
             promptExecutor = firstSessionExecutor,
             model = testModel,
             provider = LlmProvider.DEEPSEEK,
+            memoryRuntimeProvider = { memoryRuntime },
+            crossChatMemoryEnabledProvider = { true },
+            enableSubagents = false,
         )
         val firstReply = firstAgent.chat("以后请记住我喜欢深色模式")
         assertEquals("好的，已记住你喜欢深色模式。", firstReply)
 
-        // 验证记忆抽取阶段收到了完整的本轮用户与助手对话内容
-        assertEquals(2, firstSessionExecutor.capturedPrompts.size)
-        val extractionPromptText = firstSessionExecutor.capturedPrompts[1].messages
-            .joinToString("\n") { it.content }
-        assertTrue(extractionPromptText.contains("以后请记住我喜欢深色模式"))
-        assertTrue(extractionPromptText.contains("好的，已记住你喜欢深色模式。"))
+        // 验证长期记忆已写入 L1 笔记队列
+        val notes = memoryRuntime.listPendingNotes(MemoryAccess(agentId = ChatAgent.AGENT_NAME, workspace = "other"))
+        assertTrue(notes.any { it.title == "Dark mode preference" })
 
-        // 验证长期记忆已写入 Agent 作用域
-        val savedFacts = firstAgent.loadRememberedFacts(subject = MaidMemorySubjects.User)
-        assertEquals(1, savedFacts.size)
-        assertEquals("Likes dark mode", (savedFacts.single() as SingleFact).value)
-
-        // 模拟重新初始化并开启全新 ChatAgent 实例，验证跨会话记忆自动注入 Prompt
-        MaidMemoryManager.resetForTest()
-        MaidMemoryManager.init(rootPath = tempFolder.root.toPath())
-
-        val secondSessionExecutor = RecordingPromptExecutor { prompt, _ ->
-            val lastUser = prompt.messages.lastOrNull { it is Message.User }?.content.orEmpty()
-            val content = if (isMemoryExtractionPrompt(lastUser)) "[]" else "你喜欢深色模式。"
-            listOf(Message.Assistant(content = content, metaInfo = ResponseMetaInfo.Empty))
+        // 模拟重新打开新会话与全新 ChatAgent 实例，验证跨会话记忆通过 <memory_context> 自动注入 Prompt
+        val secondSessionExecutor = RecordingPromptExecutor { _, _ ->
+            listOf(Message.Assistant(content = "你喜欢深色模式。", metaInfo = ResponseMetaInfo.Empty))
         }
 
         val secondAgent = ChatAgent(
             promptExecutor = secondSessionExecutor,
             model = testModel,
             provider = LlmProvider.DEEPSEEK,
+            memoryRuntimeProvider = { memoryRuntime },
+            crossChatMemoryEnabledProvider = { true },
+            enableSubagents = false,
         )
-        val secondReply = secondAgent.chat("我喜欢什么主题？")
+        val secondReply = secondAgent.chat("我喜欢什么主题？", session = ChatSession(id = "session-2"))
         assertEquals("你喜欢深色模式。", secondReply)
 
         val secondPromptText = secondSessionExecutor.capturedPrompts.first().messages
             .joinToString("\n") { it.content }
-        assertTrue(secondPromptText.contains("Likes dark mode"))
-        assertTrue(
-            MaidMemoryManager.loadAllFacts(
-                subject = MaidMemorySubjects.User,
-                scope = MemoryScope.Agent(ChatAgent.AGENT_NAME),
-            ).isNotEmpty(),
-        )
-    }
-
-    @Test
-    fun chat_handlesNonJsonMemoryExtractionGracefullyWithoutFailingReply() = runBlocking {
-        val executor = RecordingPromptExecutor { prompt, _ ->
-            val lastUser = prompt.messages.lastOrNull { it is Message.User }?.content.orEmpty()
-            val content = if (isMemoryExtractionPrompt(lastUser)) {
-                "暂时没有需要长期记忆的新信息。"
-            } else {
-                "这是正常的对话回复。"
-            }
-            listOf(Message.Assistant(content = content, metaInfo = ResponseMetaInfo.Empty))
-        }
-
-        val agent = ChatAgent(
-            promptExecutor = executor,
-            model = testModel,
-        )
-
-        val reply = agent.chat("今天天气怎么样？")
-
-        assertEquals("这是正常的对话回复。", reply)
-        assertTrue(agent.loadRememberedFacts(subject = MaidMemorySubjects.User).isEmpty())
+        assertTrue(secondPromptText.contains("<memory_context>"))
+        assertTrue(secondPromptText.contains("Dark mode preference"))
     }
 
     @Test
     fun chat_preservesMultiTurnHistoryAndSupportsSeedAndClear() = runBlocking {
         val executor = RecordingPromptExecutor { prompt, _ ->
             val lastUser = prompt.messages.lastOrNull { it is Message.User }?.content.orEmpty()
-            val reply = when {
-                isMemoryExtractionPrompt(lastUser) -> "[]"
-                lastUser.contains("第一轮") -> "收到第一轮"
-                else -> "收到第二轮"
-            }
+            val reply = if (lastUser.contains("第一轮")) "收到第一轮" else "收到第二轮"
             listOf(Message.Assistant(content = reply, metaInfo = ResponseMetaInfo.Empty))
         }
 
         val agent = ChatAgent(
             promptExecutor = executor,
             model = testModel,
-            autoSaveMemory = false,
+            enableMemory = false,
+            enableSubagents = false,
         )
 
         assertEquals("收到第一轮", agent.chat("第一轮问题"))
@@ -351,13 +341,7 @@ class ChatAgentTest {
             tools(echoTools)
         }
         var chatTurnStep = 0
-        val executor = RecordingPromptExecutor { prompt, _ ->
-            val lastUser = prompt.messages.lastOrNull { it is Message.User }?.content.orEmpty()
-            if (isMemoryExtractionPrompt(lastUser)) {
-                return@RecordingPromptExecutor listOf(
-                    Message.Assistant(content = "[]", metaInfo = ResponseMetaInfo.Empty),
-                )
-            }
+        val executor = RecordingPromptExecutor { _, _ ->
             chatTurnStep += 1
             if (chatTurnStep == 1) {
                 listOf(
@@ -382,6 +366,8 @@ class ChatAgentTest {
             promptExecutor = executor,
             model = testModel,
             toolRegistry = registry,
+            enableMemory = false,
+            enableSubagents = false,
         )
 
         val reply = agent.chat("帮我看看现在电量多少")
@@ -393,41 +379,37 @@ class ChatAgentTest {
     }
 
     @Test
-    fun chat_failsFastWhenMemoryUninitializedOrMessageBlank() = runBlocking {
+    fun chat_failsFastWhenMessageBlank_andRunsGracefullyWhenMemoryRuntimeMissing() = runBlocking {
         val executor = RecordingPromptExecutor { _, _ ->
-            listOf(Message.Assistant(content = "unused", metaInfo = ResponseMetaInfo.Empty))
+            listOf(Message.Assistant(content = "ok", metaInfo = ResponseMetaInfo.Empty))
         }
         val agent = ChatAgent(
             promptExecutor = executor,
             model = testModel,
+            memoryRuntimeProvider = { null },
+            enableSubagents = false,
         )
 
         val blankResult = runCatching { agent.chat("   ") }
         assertTrue(blankResult.isFailure)
         assertTrue(blankResult.exceptionOrNull() is IllegalArgumentException)
 
-        MaidMemoryManager.resetForTest()
-        val uninitializedResult = runCatching { agent.chat("你好") }
-        assertTrue(uninitializedResult.isFailure)
-        assertTrue(uninitializedResult.exceptionOrNull() is IllegalStateException)
+        assertEquals("ok", agent.chat("你好"))
     }
 
     @Test
     fun chat_isolatesShortTermHistoryAcrossDifferentChatSessions() = runBlocking {
         val executor = RecordingPromptExecutor { prompt, _ ->
             val lastUser = prompt.messages.lastOrNull { it is Message.User }?.content.orEmpty()
-            val reply = when {
-                isMemoryExtractionPrompt(lastUser) -> "[]"
-                lastUser.contains("A-") -> "回复A：$lastUser"
-                else -> "回复B：$lastUser"
-            }
+            val reply = if (lastUser.contains("A-")) "回复A：$lastUser" else "回复B：$lastUser"
             listOf(Message.Assistant(content = reply, metaInfo = ResponseMetaInfo.Empty))
         }
 
         val agent = ChatAgent(
             promptExecutor = executor,
             model = testModel,
-            autoSaveMemory = false,
+            enableMemory = false,
+            enableSubagents = false,
         )
         val sessionA = ChatSession(id = "session-a", title = "会话 A")
         val sessionB = ChatSession(id = "session-b", title = "会话 B")
@@ -452,13 +434,7 @@ class ChatAgentTest {
     @Test
     fun chat_exposesSessionOutputToolForMidTurnGuiOutput() = runBlocking {
         var step = 0
-        val executor = RecordingPromptExecutor { prompt, _ ->
-            val lastUser = prompt.messages.lastOrNull { it is Message.User }?.content.orEmpty()
-            if (isMemoryExtractionPrompt(lastUser)) {
-                return@RecordingPromptExecutor listOf(
-                    Message.Assistant(content = "[]", metaInfo = ResponseMetaInfo.Empty),
-                )
-            }
+        val executor = RecordingPromptExecutor { _, _ ->
             step += 1
             if (step == 1) {
                 listOf(
@@ -483,7 +459,8 @@ class ChatAgentTest {
             promptExecutor = executor,
             model = testModel,
             provider = LlmProvider.OPENAI,
-            autoSaveMemory = false,
+            enableMemory = false,
+            enableSubagents = false,
         )
         val session = ChatSession(id = "session-mid-output")
 
@@ -500,10 +477,8 @@ class ChatAgentTest {
 
     @Test
     fun chat_injectsConfiguredPersonaIntoSystemPrompt() = runBlocking {
-        val executor = RecordingPromptExecutor { prompt, _ ->
-            val lastUser = prompt.messages.lastOrNull { it is Message.User }?.content.orEmpty()
-            val reply = if (isMemoryExtractionPrompt(lastUser)) "[]" else "遵命，主人！"
-            listOf(Message.Assistant(content = reply, metaInfo = ResponseMetaInfo.Empty))
+        val executor = RecordingPromptExecutor { _, _ ->
+            listOf(Message.Assistant(content = "遵命，主人！", metaInfo = ResponseMetaInfo.Empty))
         }
 
         val personaText = "你是一位温柔礼貌且略带俏皮的女仆助手，性格细心体贴。"
@@ -512,7 +487,7 @@ class ChatAgentTest {
             model = testModel,
             personaProvider = { personaText },
             enableMemory = false,
-            autoSaveMemory = false,
+            enableSubagents = false,
         )
 
         val reply = agent.chat("帮我整理日程")
@@ -527,7 +502,7 @@ class ChatAgentTest {
     }
 
     @Test
-    fun chat_usesVisionToolWhenFastChatDiffersFromFastVision() = runBlocking {
+    fun chat_usesVisionToolWhenMainModelDiffersFromVisionModel() = runBlocking {
         val imageFile = tempFolder.newFile("ui_state.png")
         imageFile.writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
         val imageUri = imageFile.toURI().toString()
@@ -574,7 +549,7 @@ class ChatAgentTest {
             visionToolSet = visionTool,
             directImageInputProvider = { false },
             enableMemory = false,
-            autoSaveMemory = false,
+            enableSubagents = false,
         )
 
         val reply = agent.chat(
@@ -587,6 +562,7 @@ class ChatAgentTest {
 
         assertEquals("通过视觉模型确认，画面顶部标题为“设置”。", reply)
         assertTrue(chatExecutor.capturedTools.first().any { it.name == "analyzeImage" })
+        assertFalse(chatExecutor.capturedTools.first().any { it.name == DirectImageReadToolSet.TOOL_NAME })
 
         val chatUserMessage = chatExecutor.capturedPrompts.first().messages
             .filterIsInstance<Message.User>()
@@ -604,7 +580,7 @@ class ChatAgentTest {
     }
 
     @Test
-    fun chat_acceptsDirectImageInputAndSkipsVisionToolWhenSameAsFastVision() = runBlocking {
+    fun chat_acceptsDirectImageInputAndMountsDirectImageReadToolWhenSameAsVision() = runBlocking {
         val imageFile = tempFolder.newFile("direct_photo.jpg")
         imageFile.writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte()))
         val imageUri = imageFile.toURI().toString()
@@ -624,7 +600,7 @@ class ChatAgentTest {
             provider = LlmProvider.OPENAI,
             directImageInputProvider = { true },
             enableMemory = false,
-            autoSaveMemory = false,
+            enableSubagents = false,
         )
 
         val reply = agent.chat(
@@ -637,13 +613,13 @@ class ChatAgentTest {
 
         assertEquals("我已直接识别该图片。", reply)
         assertFalse(chatExecutor.capturedTools.first().any { it.name == "analyzeImage" })
+        assertTrue(chatExecutor.capturedTools.first().any { it.name == DirectImageReadToolSet.TOOL_NAME })
 
         val chatUserMessage = chatExecutor.capturedPrompts.single().messages
             .filterIsInstance<Message.User>()
             .single()
         assertTrue(chatUserMessage.content.contains("直接看这张图"))
         assertTrue(chatUserMessage.content.contains("content://docs/note.txt"))
-        // 即使直接向多模态模型注入图片附件，提示词中也必须包含本次发送的图片 URI 并明确告知这是来自用户的图片
         assertTrue(chatUserMessage.content.contains(imageUri))
         assertTrue(chatUserMessage.content.contains("来自用户的图片"))
         val directAttachment = chatUserMessage.attachments.single() as Attachment.Image
@@ -682,43 +658,54 @@ class ChatAgentTest {
     @Test
     fun chat_crossChatMemoryToggleAndInformationSourceDeclaration_workAsExpected() = runBlocking {
         var crossChatMemoryEnabled = true
-        val executor = RecordingPromptExecutor { prompt, _ ->
-            val lastUser = prompt.messages.lastOrNull { it is Message.User }?.content.orEmpty()
-            val reply = if (isMemoryExtractionPrompt(lastUser)) "[]" else "收到。"
-            listOf(Message.Assistant(content = reply, metaInfo = ResponseMetaInfo.Empty))
+        val executor = RecordingPromptExecutor { _, _ ->
+            listOf(Message.Assistant(content = "收到。", metaInfo = ResponseMetaInfo.Empty))
         }
+
+        memoryRuntime.store.appendNote(
+            MemoryNote(
+                kind = MemoryKind.PREFERENCE,
+                scope = MemoryScope.GLOBAL,
+                title = "File extensions",
+                content = "Always show file extensions",
+                evidence = MemoryEvidence(
+                    sessionId = "s-mem-on",
+                    agentId = ChatAgent.AGENT_NAME,
+                    messageId = "seed-2",
+                ),
+            ),
+        )
 
         val agent = ChatAgent(
             promptExecutor = executor,
             model = testModel,
             provider = LlmProvider.OPENAI,
+            memoryRuntimeProvider = { memoryRuntime },
             crossChatMemoryEnabledProvider = { crossChatMemoryEnabled },
-            autoSaveMemory = false,
-        )
-        agent.rememberFact(
-            concept = MaidMemoryConcepts.userPreference,
-            value = "Always show file extensions",
-            subject = MaidMemorySubjects.User,
+            enableSubagents = false,
         )
 
-        // 1. 开启跨聊天记忆时：注入跨会话记忆并显式声明信息来源
+        // 1. 开启跨聊天记忆时：注入 <memory_context> 并挂载记忆工具
         val session1 = ChatSession(id = "s-mem-on")
         agent.chat("查看设置", session = session1)
         val promptWhenEnabled = executor.capturedPrompts.last().messages.joinToString("\n") { it.content }
         assertTrue(promptWhenEnabled.contains("[信息来源声明与优先级说明]"))
-        assertTrue(promptWhenEnabled.contains("跨聊天长期记忆（当前已开启）"))
-        assertTrue(promptWhenEnabled.contains(ChatAgent.CROSS_CHAT_MEMORY_SOURCE_HEADER))
+        assertTrue(promptWhenEnabled.contains("长期记忆（当前已开启）"))
+        assertTrue(promptWhenEnabled.contains("<memory_context>"))
         assertTrue(promptWhenEnabled.contains("Always show file extensions"))
+        assertTrue(executor.capturedTools.last().any { it.name == "memory_search" })
 
-        // 2. 关闭跨聊天记忆时：不再加载跨会话长期记忆，并在系统提示词中声明已关闭
+        // 2. 关闭跨聊天记忆时：不再加载跨会话长期记忆，也不挂载记忆工具
         crossChatMemoryEnabled = false
         executor.capturedPrompts.clear()
+        executor.capturedTools.clear()
         val session2 = ChatSession(id = "s-mem-off")
         agent.chat("查看设置", session = session2)
         val promptWhenDisabled = executor.capturedPrompts.single().messages.joinToString("\n") { it.content }
-        assertTrue(promptWhenDisabled.contains("跨聊天长期记忆（当前已关闭）"))
-        assertFalse(promptWhenDisabled.contains(ChatAgent.CROSS_CHAT_MEMORY_SOURCE_HEADER))
+        assertTrue(promptWhenDisabled.contains("长期记忆（当前已关闭）"))
+        assertFalse(promptWhenDisabled.contains("<memory_context>\n"))
         assertFalse(promptWhenDisabled.contains("Always show file extensions"))
+        assertFalse(executor.capturedTools.single().any { it.name == "memory_search" })
     }
 
     @Test
@@ -732,7 +719,7 @@ class ChatAgentTest {
             provider = LlmProvider.OPENAI,
             directImageInputProvider = { false },
             enableMemory = false,
-            autoSaveMemory = false,
+            enableSubagents = false,
         )
         val session = ChatSession(id = "s-uri-pool")
 
@@ -783,9 +770,5 @@ class ChatAgentTest {
         assertTrue(secondTurnUserMsg.contains("- [文件 URI] content://docs/report_v1.pdf"))
         assertTrue(secondTurnUserMsg.contains("- [文件 URI] content://docs/report_v2.pdf"))
         assertTrue(secondTurnUserMsg.contains("- [图片 URI] content://media/diagram_1.png"))
-    }
-
-    private fun isMemoryExtractionPrompt(content: String): Boolean {
-        return content.contains("Analyze the conversation history and identify important facts", ignoreCase = true)
     }
 }

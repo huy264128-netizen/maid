@@ -39,7 +39,6 @@ import top.aaa000111.maid.prompt.PromptResources
 import top.aaa000111.maid.provider.LlmModelCatalog
 import top.aaa000111.maid.provider.LlmModelMetadata
 import top.aaa000111.maid.provider.LlmProvider
-import top.aaa000111.maid.rag.ChatHistoryWindowPolicy
 
 class ChatContextIntegrationTest {
     private class FixtureExecutor(
@@ -110,8 +109,8 @@ class ChatContextIntegrationTest {
         val session = ChatSession(id = "fixture")
         session.recordExchange("archived", "private fixture")
         session.recordExchange("recent", "recent reply")
-        val hot = ChatHistoryWindowPolicy(maxHotTurns = 1, minHotTurns = 1).sliceHistory(session.historySnapshot())
-        val prefix = session.buildPrompt("fixed", 0.2, historyOverride = hot.visibleHistory)
+        val visibleHistory = session.historySnapshot().takeLast(2)
+        val prefix = session.buildPrompt("fixed", 0.2, historyOverride = visibleHistory)
         val input = ModelInput(
             initialPrompt = prefix,
             tools = listOf(ToolDescriptor("fixture", "Synthetic local log", emptyList(), emptyList())),
@@ -169,13 +168,11 @@ class ChatContextIntegrationTest {
         val agent = ChatAgent(
             promptExecutor = fake,
             model = model(32_768),
-            plannerLifecycleManager = null,
             researchAgent = null,
             visionToolSet = null,
             directImageInputProvider = { false },
             personaProvider = { "" },
             enableMemory = false,
-            autoSaveMemory = false,
         )
         val dispatcher = ChatTaskDispatcher(chatAgent = agent, availabilityChecker = { ChatModelAvailability.Ready })
         val session = dispatcher.ensureInitialSession("fixture")

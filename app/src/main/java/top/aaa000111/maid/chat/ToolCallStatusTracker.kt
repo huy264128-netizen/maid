@@ -17,8 +17,8 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
 /**
- * 协程上下文元素：用于在 `ChatAgent` -> `PlannerLifecycleManager` -> `PlannerAgent` -> `DeviceActionAgent`
- * 的跨层调用链中自动传递当前所属的 [ChatSession]，以便任何层级的工具调用都能实时在会话界面中展示。
+ * 协程上下文元素：用于在主 AI 及子代理/下游工具调用链中自动传递当前所属的 [ChatSession]，
+ * 以便各层级的工具调用都能实时在会话界面中展示。
  */
 class ChatSessionContext(
     val session: ChatSession,
@@ -43,17 +43,34 @@ object ToolCallDisplayFormatter {
     }
 
     private val knownToolLabels: Map<String, String> = mapOf(
-        // 会话 / 权限 / 视觉 / 规划工具
+        // 会话 / 权限 / 视觉 / 记忆 / 子代理 / 异步任务控制工具
         "output" to "输出消息",
         "sendFileCard" to "发送文件卡片",
         "requestToolsetPermission" to "请求工具集权限",
         "analyzeImage" to "视觉模型识图",
         "readImage" to "直接读取图片",
-        "planAndExecuteTask" to "委托复杂任务规划",
-        "setCheckpoints" to "设置规划检查点",
-        "updateLifecycleNote" to "记录规划工作记忆",
-        "finish" to "推进/完成规划检查点",
+        "memory_search" to "检索长期记忆",
+        "memory_read" to "读取记忆页面",
+        "memory_remember" to "记录长期记忆",
+        "memory_forget" to "遗忘指定记忆",
+        "subagent_run" to "启动子代理",
+        "subagent_cancel" to "取消子代理",
+        "monitor" to "查询异步任务进度",
+        "wait" to "等待异步任务结果",
+        "yield" to "收集已就绪异步结果",
         "executeDeviceTask" to "执行设备操作任务",
+        "waitDeviceTask" to "等待设备操作结果",
+        "waitLinuxTask" to "等待 Linux 任务结果",
+        "waitResearchTask" to "等待调研结果",
+        "executeBrowserTask" to "执行浏览器任务",
+        "waitBrowserTask" to "等待浏览器任务结果",
+        "createVirtualDisplay" to "创建虚拟显示器",
+        "executeVirtualDisplayTask" to "在虚拟显示器执行任务",
+        "waitVirtualDisplayTask" to "等待虚拟显示器结果",
+        "releaseVirtualDisplay" to "释放虚拟显示器",
+        "listImageGenTargets" to "列出图片生成目标",
+        "generateImage" to "生成图片",
+        "waitImageGeneration" to "等待图片生成结果",
         // ResearchAgent / 分类联网检索与网页阅读工具
         "executeResearchTask" to "委托联网资料调研",
         "checkSearchEngines" to "探测可用搜索引擎",
